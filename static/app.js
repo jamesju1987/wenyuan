@@ -15,7 +15,7 @@ const S = {
   customers: [],
   lastJobId: null,
   sig: "",
-  reviewTab: "pending_review",
+  reviewTab: "pending_review", reviewOffset: 0, activityOffset: 0,
   activityFilter: "",
   cols: [],
   colFocus: 0,
@@ -210,7 +210,7 @@ async function tick(first = false) {
     if (fresh.length) S.lastJobId = Math.max(...fresh.map((j) => j.id));
   }
   if (S.route === "overview") updateOverview(jobs);
-  if (S.route === "review") loadReview(true);
+  if (S.route === "review" && !$(".sheet-backdrop")) loadReview(true);
   if (S.route === "activity" && !first) renderActivity();
 }
 
@@ -231,9 +231,10 @@ function renderOverview() {
       </div>
     </div>
     <div class="stats" id="stats"></div>
-    <div class="group-title">最近处理 <span class="processing hidden" id="proc"><span class="spinner"></span><span id="proc-n"></span></span><button class="btn plain more" onclick="go('activity')">全部记录</button></div>
+    <div class="group-title">最近处理 <button class="btn plain" id="quality">${ic("sparkles")}识别评估</button><span class="processing hidden" id="proc"><span class="spinner"></span><span id="proc-n"></span></span><button class="btn plain more" onclick="go('activity')">全部记录</button></div>
     <div class="group" id="recent"><div class="empty">${ic("tray")}<h3>还没有处理过文件</h3>拖入文件试试看</div></div>
   </div>`;
+  $("#quality").onclick = () => qualitySheet().catch(fail);
   $("#pick-files").onclick = () => $("#file-input").click();
   makeCombo($("#drop-project-host"), $("#drop-project"), { options: projectChoices([], "自动识别项目"), allowEmpty: true, placeholder: "自动识别项目", minWidth: 400 });
   updateStats();
@@ -680,11 +681,12 @@ function typeSheet(t, o = {}) {
 /* ---------------------------------------------------------------- 待复核 */
 function renderReview() {
   const c = S.st?.counts || {};
-  toolbar("待复核", "AI 拿不准的文件，确认后按规范归档", `<button class="btn" id="tb-rerun-all">${ic("sparkles")}全部重新识别</button>`);
+  toolbar("待复核", "逐份核对，或勾选同一批资料统一指定项目", `<button class="btn" id="tb-rerun-all">${ic("refresh")}重识别本页</button>`);
   $("#tb-rerun-all").onclick = async () => {
-    const cards = $$(".card[data-job]");
-    for (const el of cards) await api(`/api/jobs/${el.dataset.job}/rerun`, { method: "POST" }).catch(() => {});
-    toast("已提交重新识别", `${cards.length} 个文件`);
+    const items = $$("#rv-list .card[data-job]").map(el=>({job_id:Number(el.dataset.job)}));
+    if (!items.length) return;
+    sheet(`<h2>重新识别本页 ${items.length} 份？</h2><p class="intro">将重新判断文件，未保存的修改会丢失。</p>`,
+      async ()=>batchResult(await api("/api/review/rerun",{json:{items}})), "重新识别");
   };
   content.innerHTML = `<div class="page" style="max-width:900px">
     <div class="review-head"><div class="segmented" id="rv-tabs">
@@ -692,10 +694,11 @@ function renderReview() {
       <button data-t="unmatched">未匹配 <span class="n" id="n-un">${c.unmatched ?? ""}</span></button>
       <button data-t="duplicate">重复文件</button></div>
       <div class="spacer" style="flex:1"></div><span class="desc" style="color:var(--secondary);font-size:11.5px">按 <span class="kbd">⏎</span> 确认当前卡片</span></div>
+    <div class="pagebar"><div id="review-actions"><label><input type="checkbox" id="pick-all"> 选择本页</label><button class="btn primary" disabled id="batch-preview">批量复核</button></div><div id="review-pages"></div></div>
     <div id="rv-list"></div></div>`;
   $$("#rv-tabs button").forEach((b) => {
     b.classList.toggle("on", b.dataset.t === S.reviewTab);
-    b.onclick = () => { S.reviewTab = b.dataset.t; renderReview(); };
+    b.onclick = () => { S.reviewTab = b.dataset.t; S.reviewOffset=0; renderReview(); };
   });
   loadReview(false);
 }
@@ -707,7 +710,14 @@ async function loadReview(soft) {
   if ($("#n-pr")) { $("#n-pr").textContent = c.review ?? ""; $("#n-un").textContent = c.unmatched ?? ""; }
   const status = S.reviewTab === "unmatched" ? "unmatched,error" : S.reviewTab;
   let jobs;
-  try { jobs = await api(`/api/jobs?status=${status}&limit=200`); } catch (e) { return fail(e); }
+  try {
+    const page = await api(`/api/jobs?status=${status}&paged=true&limit=40&offset=${S.reviewOffset}`);
+    if (!list.isConnected) return;
+    jobs=page.items;
+    paging($("#review-pages"),"reviewOffset",page.total,40,renderReview);
+    $("#tb-rerun-all").disabled=!jobs.length || S.reviewTab==="duplicate";
+    $("#review-actions").hidden=S.reviewTab==="duplicate";
+  } catch (e) { return fail(e); }
   if (S.reviewTab === "duplicate") {
     list.innerHTML = jobs.length ? `<div class="group">${jobs.map((j) => `<div class="file-row">${docIcon(j.original_name)}<div class="meta"><div class="name">${esc(j.original_name)}</div><div class="sub">与已有文件相同：${esc(j.result?.existing_name || "")}</div></div>
       <div class="right"><div class="acts" style="opacity:1"><button class="btn" data-reveal="${esc(j.staged_path)}">${ic("folder")}显示重复件</button><button class="btn" data-reveal="${esc(j.result?.existing_path || "")}">显示已有文件</button><button class="btn" data-again="${j.id}">仍然归档</button><button class="btn" data-dismiss="${j.id}">移出列表</button></div><span>${fmtTime(j.created_at)}</span></div></div>`).join("")}</div>
@@ -734,11 +744,12 @@ async function loadReview(soft) {
     }
     list.prepend(reviewCard(j));
   }
+  batchControls();
   if (!jobs.length) {
     list.innerHTML = `<div class="empty">${ic("check")}<h3>${S.reviewTab === "unmatched" ? "没有未匹配的文件" : "全部处理完了"}</h3>新文件识别有把握时会自动归档</div>`;
   }
 }
-const cardSig = (j) => `${j.status}|${j.confidence}|${j.method}|${j.staged_path}|${j.missing ? 1 : 0}`;
+const cardSig = (j) => `${j.status}|${j.sha256}|${j.confidence}|${j.method}|${j.staged_path}|${j.missing ? 1 : 0}`;
 
 function removeCard(el) {
   el.style.transition = "opacity .25s, transform .25s";
@@ -780,7 +791,7 @@ function reviewCard(j) {
   const curName = j.current_name || j.original_name;
   const renamed = curName && j.original_name && curName !== j.original_name && !j.missing;
   el.innerHTML = `
-    <div class="card-top">${isImage(curName) && !j.missing && j.staged_path ? `<img class="thumb" alt="" loading="lazy" data-act="ql" title="快速查看" src="/api/download?path=${encodeURIComponent(j.staged_path)}">` : docIcon(curName)}
+    <div class="card-top"><input type="checkbox" aria-label="选择 ${esc(curName)}" data-pick ${j.missing ? "disabled":""}>${isImage(curName) && !j.missing && j.staged_path ? `<img class="thumb" alt="" loading="lazy" data-act="ql" title="快速查看" src="/api/download?path=${encodeURIComponent(j.staged_path)}">` : docIcon(curName)}
       <div class="meta"><div class="name selectable">${esc(curName)}</div><div class="sub">${renamed ? `已改名（原名 ${esc(j.original_name)}） · ` : ""}${fmtSize(j.size)} · ${esc(j.source || "")} · ${fmtTime(j.created_at)}${s.title_source && !renamed ? ` · 标题来自${esc(s.title_source)}` : ""}</div></div>
       <div class="meter" title="${esc(confDetail(j).title)}">${j.status === "unmatched" ? "未找到项目" : `把握 ${conf}%`}<span class="bar"><i style="width:${Math.max(conf, 4)}%;background:${color}"></i></span></div>
       <button class="btn plain icon" title="快速查看（空格）" data-act="ql">${ic("eye")}</button>
@@ -804,6 +815,7 @@ function reviewCard(j) {
       <label>状态</label><div class="full"><div class="segmented" data-f="status">${statuses.map((x) => `<button type="button" data-v="${x}" class="${x === (s.status || "正式") ? "on" : ""}">${x}</button>`).join("")}</div></div>
     </div>
     <input type="hidden" data-f="project_id" value="${esc(s.project_id || "")}"><input type="hidden" data-f="doc_type" value="${esc(s.doc_type || "")}">
+    <label class="independent"><input type="checkbox" data-f="independent"> 单独保存，不替换已有版本</label>
     <div class="preview-name" data-preview>…</div>
     <div class="card-foot">
       <label class="remember">${ic("sparkles")}记住规则：文件名包含 <input class="field" data-remember placeholder="例如 ERP门户"> 时归入此项目</label>
@@ -818,20 +830,25 @@ function reviewCard(j) {
   const get = () => {
     const v = (k) => $(`[data-f="${k}"]`, el)?.value || "";
     return {
+      independent: $('[data-f="independent"]',el).checked, expected_sha:j.sha256,
       project_id: v("project_id") ? Number(v("project_id")) : null, doc_type: v("doc_type"), title: v("title"),
       doc_date: v("doc_date"), version: v("version").trim(), status: $(`[data-f="status"] .on`, el)?.dataset.v || "正式",
     };
   };
-  let timer;
+  el.reviewData = ()=>({...get(),job_id:j.id});
+  const previewFor = f=>api("/api/preview-name", {json:{...f, ext:curName.match(/(\.tar\.(?:gz|bz2|xz)|\.[^.]+)$/i)?.[0] || ""}});
+  let timer, serial=0;
   const preview = () => {
+    const token=++serial;
     clearTimeout(timer);
     timer = setTimeout(async () => {
       const f = get();
       const box = $("[data-preview]", el);
       if (!f.project_id) { box.innerHTML = `<span class="path">选择项目后显示归档名称</span>`; return; }
       try {
-        const r = await api("/api/preview-name", { json: { ...f, ext: "." + extOf(j.original_name) } });
-        box.innerHTML = `<span class="path">${esc(r.path)}</span><br>${esc(r.name)} <span class="${r.valid ? "ok" : "bad"}">${r.valid ? "✓ 符合命名规范" : "✗ 不符合命名规范"}</span>`;
+        const r = await previewFor(f);
+        if(token!==serial) return;
+        box.innerHTML = `${compareText(r)}<span class="path">${esc(r.path)}</span><br>${esc(r.name)} <span class="${r.valid ? "ok" : "bad"}">${r.valid ? "✓ 符合命名规范" : "✗ 不符合命名规范"}</span>`;
         if (r.version && !$('[data-f="version"]', el).value) $('[data-f="version"]', el).placeholder = `自动（${r.version}）`;
       } catch (e) { box.textContent = e.message; }
     }, 220);
@@ -841,9 +858,16 @@ function reviewCard(j) {
   const confirm = async () => {
     const f = get();
     if (!f.project_id) return toast("请选择项目", j.original_name, "error");
+    if (!f.doc_type) return toast("请选择类型", j.original_name, "error");
+    if (!f.title.trim()) return toast("请填写文档标题", j.original_name, "error");
     const btn = $('[data-act="ok"]', el);
     btn.disabled = true;
     try {
+      const before = await previewFor(f);
+      if(before.previous && !window.confirm(`将把 ${before.previous.archive_name} 转入历史版本，保存为 ${before.name}。继续归档？`)){
+        btn.disabled=false;return;
+      }
+      f.expected_file=before.expected_file;f.expected_document=before.expected_document;f.expected_version=before.expected_version;
       const r = await api(`/api/jobs/${j.id}/confirm`, { json: { ...f, remember: $("[data-remember]", el).value.trim() } });
       removeCard(el);
       toast("已归档", r.job?.result?.name || "");
@@ -894,17 +918,19 @@ function reviewCard(j) {
 
 /* ---------------------------------------------------------------- 处理记录 */
 async function renderActivity() {
-  toolbar("处理记录", "每一次自动或人工操作都可追溯、可撤销");
+  toolbar("处理记录", "查看处理过程，撤销当前版本的归档");
   const filters = [["", "全部"], ["archived", "已归档"], ["pending_review", "待复核"], ["unmatched,error", "未匹配"], ["unpacked", "已解压"], ["duplicate,skipped", "重复"], ["ignored", "已忽略"]];
   if (!$("#act-list")) {
-    content.innerHTML = `<div class="page"><div class="review-head"><div class="segmented" id="act-tabs">${filters.map(([k, v]) => `<button data-k="${k}">${v}</button>`).join("")}</div></div><div class="group" id="act-list"></div></div>`;
-    $$("#act-tabs button").forEach((b) => (b.onclick = () => { S.activityFilter = b.dataset.k; renderActivity(); }));
+    content.innerHTML = `<div class="page"><div class="review-head"><div class="segmented" id="act-tabs">${filters.map(([k, v]) => `<button data-k="${k}">${v}</button>`).join("")}</div></div><div class="pagebar"><div id="activity-pages"></div></div><div class="group" id="act-list"></div></div>`;
+    $$("#act-tabs button").forEach((b) => (b.onclick = () => { S.activityFilter = b.dataset.k; S.activityOffset=0; renderActivity(); }));
   }
   $$("#act-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.k === S.activityFilter));
   try {
-    const jobs = await api(`/api/jobs?limit=300${S.activityFilter ? `&status=${S.activityFilter}` : ""}`);
+    const page = await api(`/api/jobs?paged=true&limit=100&offset=${S.activityOffset}${S.activityFilter ? `&status=${S.activityFilter}` : ""}`);
     const box = $("#act-list");
     if (!box) return;
+    paging($("#activity-pages"), "activityOffset", page.total,100,renderActivity);
+    const jobs = page.items;
     box.innerHTML = jobs.length ? jobs.map(jobRow).join("") : `<div class="empty">${ic("activity")}<h3>暂无记录</h3></div>`;
     bindJobRows(box);
   } catch (e) { fail(e); }
@@ -1134,7 +1160,7 @@ async function renderProjects() {
       <td>${p.biz_line ? `<span class="tag clip-tag" title="${esc(p.biz_line)}">${hl(p.biz_line)}</span>` : `<span class="sub">—</span>`}</td>
       <td>${p.status === "已结项" ? `<span class="tag">已结项</span>` : `<span class="tag green">进行中</span>`}</td>
       <td class="num">${p.file_count}</td>
-      <td class="row-acts"><button class="btn" data-edit="${p.id}">编辑</button><button class="btn plain icon" title="在${FM()}中打开项目目录" data-dir="${esc(p.customer_dir + "/" + p.dir_name)}">${ic("folder")}</button><button class="btn plain icon" title="生成归档包" data-pack="${p.id}">${ic("archive")}</button></td></tr>`).join("");
+      <td class="row-acts"><button class="btn" data-edit="${p.id}">编辑</button><button class="btn plain icon" title="在${FM()}中打开项目目录" data-dir="${esc(p.customer_dir + "/" + p.dir_name)}">${ic("folder")}</button><button class="btn plain icon" title="客户交付与内部打包" data-pack="${p.id}">${ic("archive")}</button></td></tr>`).join("");
     $("#pj-table").innerHTML = `<table class="table fixed">
       <colgroup><col style="width:186px"><col style="width:27%"><col><col style="width:118px"><col style="width:74px"><col style="width:48px"><col style="width:136px"></colgroup>
       <thead><tr><th>项目编号</th><th>客户</th><th>项目</th><th>业务线</th><th>状态</th><th class="num">文件</th><th></th></tr></thead>
@@ -1150,7 +1176,7 @@ async function renderProjects() {
     if (btn?.dataset.dir) return openPath(btn.dataset.dir, "open");
     if (btn?.dataset.pack) {
       btn.disabled = true;
-      try { const r = await api(`/api/projects/${btn.dataset.pack}/package`, { method: "POST" }); toast("归档包已生成", `${r.name}（${r.files} 个文件）`); openPath(r.path, "reveal"); }
+      try { await packageSheet(btn.dataset.pack); }
       catch (err) { fail(err); } finally { btn.disabled = false; }
       return;
     }
@@ -1194,6 +1220,8 @@ function projectSheet(p) {
     ${p ? `<label>归档目录</label><div class="mono selectable" style="font-size:11.5px;color:var(--secondary);word-break:break-all">${esc(p.customer_dir)}/${esc(p.dir_name)}</div>` : ""}
     <label>状态</label><div><div class="segmented" data-status>${["进行中", "已结项"].map((s) => `<button type="button" data-v="${s}" class="${(p?.status || "进行中") === s ? "on" : ""}">${s}</button>`).join("")}</div></div>
     <label>起止日期</label><div style="display:flex;gap:6px"><input class="field" type="date" name="start_date" value="${esc(p?.start_date || "")}" style="flex:1"><input class="field" type="date" name="end_date" value="${esc(p?.end_date || "")}" style="flex:1"></div>
+    <span></span><label class="check-line"><input name="local_only" type="checkbox" ${p?.local_only?"checked":""}>仅本地处理此项目</label>
+    <div class="hint">存在保密项目时，自动识别全部在本机完成。明确指定普通项目时可使用在线模型。</div>
     <label>项目关键词</label><input class="field" name="keywords" value="${esc((p?.keywords || []).join("、"))}" placeholder="系统名称、IP 段等，用顿号分隔">
     <div class="sep"></div>
     <label>客户全称</label><input class="field" name="customer_full" list="cust-list" value="${esc(p?.customer_full || "")}" ${p ? "disabled" : ""} placeholder="如 上海澄湾科技有限公司">
@@ -1204,6 +1232,7 @@ function projectSheet(p) {
   const bd = sheet(html, async (root) => {
     const v = (n) => $(`[name="${n}"]`, root).value.trim();
     const body = {
+      local_only: $('[name="local_only"]',root).checked,
       project_no: v("project_no"), name: v("name"), short_name: v("short_name"), biz_line: v("biz_line"),
       status: $("[data-status] .on", root).dataset.v, start_date: v("start_date"), end_date: v("end_date"),
       keywords: v("keywords"), customer_aliases: v("customer_aliases"),
@@ -1298,13 +1327,14 @@ async function renderSettings() {
   try { s = await api("/api/settings"); } catch (e) { return fail(e); }
   const pct = (x) => Math.round(x * 100);
   content.innerHTML = `<div class="page" style="max-width:720px">
+    ${privacyHtml(s)}
     <div class="group-title">${ic("folder")}文件夹</div>
     <div class="group">
       <div class="row"><span class="lbl">归档库位置</span><input class="field grow mono" id="st-root" value="${esc(s.archive_root)}"><button class="btn" id="st-pick">选择…</button><button class="btn icon" title="在${FM()}中打开" id="st-open">${ic("open")}</button></div>
       <div class="row"><span class="lbl">收件箱</span><input class="field grow mono" id="st-inbox" value="${esc(s.inbox_dir)}" placeholder="留空 = 归档库下的 _收件箱"><button class="btn" id="st-pick-inbox">选择…</button></div>
       <div class="row"><div class="grow"><div>自动整理</div><div class="desc">监听收件箱，新文件放进来后自动识别、重命名、归档</div></div><label class="switch"><input type="checkbox" id="st-watch" ${s.watch_enabled ? "checked" : ""}><span></span></label></div>
     </div>
-    <p class="note">更换归档库位置不会移动已有文件；如需迁移，请先在${FM()}中把整个文件夹移过去，再在这里选择新位置。</p>
+    <p class="note">迁移前暂停自动整理，先把整个归档库复制到新位置，再选择新目录。系统会校验文件、备份数据库并更新路径。核对无误后再处理旧副本。</p>
 
     <div class="group-title">${ic("tray")}文件来源<span class="more desc" style="color:var(--secondary)">只复制，不移动、不删除原文件</span></div>
     <div class="group" id="st-sources"><div class="row"><span class="desc">正在读取…</span></div></div>
@@ -1381,8 +1411,18 @@ async function renderSettings() {
     <p class="note">文渊 ${esc(S.st?.version || "")} · 数据与设置保存在程序目录的 data 文件夹 · 服务只监听本机 127.0.0.1</p>
   </div>`;
 
+  syncIndex();
+  $$("[data-setting]").forEach(input=>input.onchange=async ()=>{
+    if(input.id==="session-only" && input.checked && !window.confirm("从当前设置中移除已保存的密钥和密码？退出后须重新输入。")) {input.checked=false;return;}
+    try {
+      await api("/api/settings",{json:{[input.dataset.setting]:input.checked}});
+      syncIndex();tick();
+    } catch(e) {input.checked=!input.checked;fail(e);}
+  });
+  $("#clear-ai").onclick=()=>sheet("<h2>清空历史调用记录？</h2><p class='intro'>清除本库 ai_calls 表内的调用信息，文件与识别结果保留。</p>",async()=>{await api("/api/privacy/clear",{method:"POST"});toast("已清空调用记录");},"清空");
+  $("#rebuild-index").onclick=async()=>{try{await api("/api/index/rebuild",{method:"POST"});syncIndex();}catch(e){fail(e);}};
   const save = async (changes, msg) => {
-    try { await api("/api/settings", { json: changes }); if (msg) toast(msg); S.sig = ""; tick(); } catch (e) { fail(e); }
+    try { await api("/api/settings", { json: changes }); if (msg) toast(msg); S.sig = ""; tick(); } catch (e) { if(changes.archive_root) $("#st-root").value=S.st.root; fail(e); }
   };
   const bindText = (id, key, msg) => $(id).addEventListener("change", (e) => save({ [key]: e.target.value.trim() }, msg));
   bindText("#st-root", "archive_root", "归档库位置已更新");
@@ -1522,18 +1562,27 @@ async function loadSources(data) {
 }
 
 /* ---------------------------------------------------------------- 搜索 */
-async function renderSearch(q) {
+async function renderSearch(q, scope="all", offset=0) {
   q = q ?? S.query;
   S.query = q;
   $("#search").value = q;
   toolbar("搜索", q ? `“${q}”` : "");
-  content.innerHTML = `<div class="page"><div class="group" id="sr"><div class="empty"><span class="spinner" style="display:inline-block"></span></div></div></div>`;
+  content.innerHTML = `<div class="page"><div class="pagebar"><div class="segmented" id="search-scope">${[["all","全部"],["name","名称与摘要"],["body","正文"]].map(([k,v])=>`<button class="${scope===k?"on":""}" data-scope="${k}">${v}</button>`).join("")}</div><div id="search-pages"></div></div><div class="note" id="search-info"></div><div class="group" id="sr"><div class="empty"><span class="spinner" style="display:inline-block"></span></div></div></div>`;
   let rows = [];
-  try { rows = await api(`/api/search?q=${encodeURIComponent(q)}`); } catch (e) { return fail(e); }
+  const box=$("#sr");
+  $$("#search-scope button").forEach(b=>b.onclick=()=>renderSearch(q,b.dataset.scope));
+  try {
+    const [data, info] = await Promise.all([api(`/api/search?limit=81&scope=${scope}&offset=${offset}&q=${encodeURIComponent(q)}`),api("/api/index")]);
+    if (!box.isConnected) return;
+    $("#search-info").textContent=indexLine(info);
+    rows=data.slice(0,80);
+    $("#search-pages").innerHTML=`<button class="btn" data-step="-1" ${offset?"":"disabled"}>上一页</button><span>第 ${1+offset/80} 页</span><button class="btn" data-step="1" ${data.length>80?"":"disabled"}>下一页</button>`;
+    $$("#search-pages button").forEach(b=>b.onclick=()=>{content.scrollTop=0;renderSearch(q,scope,offset+Number(b.dataset.step)*80);});
+  } catch (e) { box.textContent=e.message;return fail(e); }
   const hl = (t) => fzHighlight(t || "", q);
-  $("#tb-sub").textContent = `“${q}” · ${rows.length} 个结果`;
+  $("#tb-sub").textContent = `“${q}” · 本页 ${rows.length} 个结果`;
   $("#sr").innerHTML = rows.length ? rows.map((r) => `<div class="result" data-path="${esc(r.rel)}">${docIcon(r.archive_name)}<div class="meta" style="flex:1;min-width:0"><div class="name" style="font-weight:500">${hl(r.archive_name)}</div>
-      <div class="sub" style="color:var(--secondary);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.customer_short || "")} · ${esc(r.project_short || "")} · ${esc(r.type_name)}${r.summary ? " · " + hl(r.summary) : ""}</div></div>
+      <div class="sub" style="color:var(--secondary);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.customer_short || "")} · ${esc(r.project_short || "")} · ${esc(r.type_name)}${r.summary ? " · " + hl(r.summary) : ""}</div>${r.excerpt ? `<div class="excerpt">正文 · ${hl(r.excerpt)}</div>`:""}</div>
       ${r.state === "superseded" ? `<span class="tag">历史版本</span>` : ""}<button class="btn plain icon" data-ql="${esc(r.archive_path)}" title="快速查看">${ic("eye")}</button><button class="btn plain" data-loc="${esc(r.rel)}">在归档库中显示</button></div>`).join("")
     : `<div class="empty">${ic("search")}<h3>没有找到</h3>可以搜索文件名、标题、摘要、客户或项目简称，多个词用空格分隔</div>`;
   $$("[data-ql]", $("#sr")).forEach((b) => (b.onclick = () => openPath(b.dataset.ql, "quicklook")));
@@ -1547,6 +1596,154 @@ window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") { e.preventDefault(); $("#search").focus(); $("#search").select(); }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o" && S.route !== "settings") { e.preventDefault(); $("#file-input").click(); }
 });
+
+/* 1.8 · 选择、预览和确认 */
+function paging(node, key, total, size, draw) {
+  const offset = S[key] || 0;
+  if (!node) return;
+  if (offset >= total && offset) { S[key] = 0; draw(); return; }
+  node.innerHTML = `<span>共 ${total} 条</span>` + (total > size ? `
+    <button class="btn" data-dir="-1" ${offset ? "" : "disabled"}>上一页</button>
+    <span>${offset / size + 1} / ${Math.ceil(total / size)}</span>
+    <button class="btn" data-dir="1" ${offset + size >= total ? "disabled" : ""}>下一页</button>` : "");
+  $$("button", node).forEach(b => b.onclick = () => {
+    S[key] = offset + Number(b.dataset.dir) * size;
+    content.scrollTop = 0;
+    draw();
+  });
+}
+function batchResult(r) {
+  const errors = r.items.filter(x => !x.ok);
+  toast("批量处理", `成功 ${r.success} 条，失败 ${errors.length} 条`, errors.length ? "error" : "");
+  if (errors.length) sheet(`<h2>请核对以下文件</h2><div class="body">${errors.map(x => `<p>${esc(x.name || x.job_id)} · ${esc(x.error)}</p>`).join("")}</div>`,()=>true,"知道了");
+  S.sig = "";
+  tick();
+}
+function batchControls() {
+  const box = $("#review-actions");
+  if (!box) return;
+  box.hidden = S.reviewTab === "duplicate";
+  const picks = $$("[data-pick]:not(:disabled)", $("#rv-list"));
+  const checked = () => picks.filter(b=>b.checked).map(b=>b.closest(".card"));
+  const update = () => {
+    const n = checked().length;
+    $("#pick-all").checked = n > 0 && n === picks.length;
+    $("#pick-all").indeterminate = n > 0 && n < picks.length;
+    $("#batch-preview").textContent = `批量复核（${n}）`;
+    $("#batch-preview").disabled = !n;
+  };
+  picks.forEach(b=>b.onchange=update);
+  $("#pick-all").onchange = e=>{picks.forEach(b=>b.checked=e.target.checked);update();};
+  $("#batch-preview").onclick = ()=>batchSheet(checked());
+  update();
+}
+function compareText(r) {
+  return r.previous ? `<div class="was">转入历史版本 · ${esc(r.previous.archive_name)} · ${fmtSize(r.previous.size)}</div>` : "";
+}
+function batchSheet(cards) {
+  const data = cards.map(c=>c.reviewData());
+  const projects = S.projects.map(p=>`<option value="${p.id}">${esc(p.project_no+" · "+p.label)}</option>`).join("");
+  const types = S.std.types.filter(t=>t.enabled).map(t=>`<option value="${esc(t.code)}">${esc(t.name)}</option>`).join("");
+  const root = sheet(`<h2>批量复核 · ${data.length} 份</h2><p class="intro">可统一指定项目和类型。日期、标题、状态沿用每张卡片的选择。</p>
+    <div class="body"><div class="grid"><label>归属项目</label><select class="field" id="bulk-project"><option value="">沿用每份的项目</option>${projects}</select>
+    <label>交付类型</label><select class="field" id="bulk-kind"><option value="">沿用每份的类型</option>${types}</select>
+    <span></span><label class="check-line"><input type="checkbox" id="bulk-new">全部作为独立文档保存</label></div></div>`, async bd=>{
+      const p = $("#bulk-project",bd).value, kind = $("#bulk-kind",bd).value;
+      const items = data.map(t=>({...t, project_id:p ? Number(p): t.project_id, doc_type:kind || t.doc_type,
+        independent:$("#bulk-new",bd).checked || t.independent, remember:""}));
+      const r = await api("/api/review/preview",{json:{items}});
+      const rows = r.items;
+      const html = rows.map(x=>`<div class="check-row"><b>${esc(x.name || x.job_id)}</b>${x.ok ?
+        `${compareText(x.preview)}<div class="new-path">→ ${esc(x.preview.path+x.preview.name)}</div>` : `<div class="was">${esc(x.error)}</div>`}</div>`).join("");
+      if (r.success !== data.length) {
+        sheet(`<h2>请补全项目或重新识别</h2><div class="body">${html}</div>`,()=>true,"返回修改");
+        return false;
+      }
+      rows.forEach((x,i)=>Object.assign(items[i], {expected_file:x.preview.expected_file, expected_document:x.preview.expected_document, expected_version:x.preview.expected_version}));
+      sheet(`<h2>确认归档 ${items.length} 份文件</h2><p class="intro">核对新旧名称与去向。同批冲突的版本会暂停，保留在复核列表。</p><div class="body">${html}</div>`,
+        async ()=>batchResult(await api("/api/review/confirm",{json:{items}})), "确认归档");
+    },"预览去向");
+  $(".sheet",root).classList.add("wide-sheet");
+}
+
+async function packageSheet(pid) {
+  const rows = await api(`/api/projects/${pid}/delivery`);
+  const names = rows.map(r=>`<label class="check-row delivery-line">
+    <input type="checkbox" data-file="${r.id}" ${r.reason ? "disabled" : r.sensitive ? "" : "checked"}>
+    <span><b>${esc(r.external)}</b><small>${esc(r.archive_name)} · ${fmtSize(r.size)}</small></span>
+    <span class="tag">${esc(r.reason || (r.sensitive ? "高敏" : r.status))}</span></label>`).join("");
+  const root = sheet(`<h2>打包项目</h2><p class="intro">文件只保存在本机。生成后请检查内容再发送。</p><div class="body">
+    <div class="segmented" id="pack-mode"><button class="on" data-mode="delivery">客户交付</button><button data-mode="package">内部全量</button></div>
+    <div id="delivery-list"><p>只允许选择当前正式稿和签字稿。高敏文件默认不选，历史版本和原始证据不交付。</p>
+    ${names || "<p>还没有已归档文件</p>"}
+    <label hidden id="ack-line"><input type="checkbox" id="ack-sensitive">已核对所选高敏文件，可以加入交付包</label></div>
+    <div id="internal-warning" hidden><p class="was">包含项目目录中的历史稿、证据、未登记资料及敏感文件。仅供内部留存。</p></div></div>`, async bd=>{
+      const full = $("#pack-mode .on",bd).dataset.mode === "package";
+      const files = $$("[data-file]:checked",bd).map(x=>Number(x.dataset.file));
+      const r = await api(`/api/projects/${pid}/${full ? "package" : "delivery"}`, full ? {method:"POST"} : {json:{files,allow_sensitive:$("#ack-sensitive",bd).checked}});
+      toast("已生成压缩包",`${r.name} · ${r.files} 份`);
+      openPath(r.path,"reveal");
+    },"生成交付包");
+  $(".sheet",root).classList.add("wide-sheet");
+  const draw = ()=>{
+    const full = $("#pack-mode .on",root).dataset.mode === "package";
+    $("#delivery-list",root).hidden = full;
+    $("#internal-warning",root).hidden = !full;
+    const chosen = $$("[data-file]:checked",root).map(b=>Number(b.dataset.file));
+    const sensitive = rows.some(x=>chosen.includes(x.id) && x.sensitive);
+    $("#ack-line",root).hidden = !sensitive;
+    const btn = $("[data-ok]",root);
+    btn.textContent = full ? "生成内部归档包" : `生成交付包（${chosen.length}）`;
+    btn.disabled = !full && (!chosen.length || sensitive && !$("#ack-sensitive",root).checked);
+  };
+  $$("#pack-mode button",root).forEach(b=>b.onclick=e=>{
+    e.preventDefault();$("#pack-mode .on",root).classList.remove("on");b.classList.add("on");draw();
+  });
+  root.onchange=e=>{
+    if (e.target.matches("[data-file]")) $("#ack-sensitive",root).checked=false;
+    draw();
+  };
+  draw();
+}
+
+async function qualitySheet() {
+  const q = await api("/api/quality");
+  const pct = (x,n)=>n ? (100*x/n).toFixed(1)+"%" : "—";
+  const row = (name,t)=>`<tr><td>${esc(name)}</td><td>${t.n}</td><td>${pct(t.project,t.n)}</td><td>${pct(t.kind,t.n)}</td><td>${pct(t.both,t.n)}</td></tr>`;
+  const group = g=>Object.entries(g).map(([k,v])=>row(k,v)).join("");
+  const bd=sheet(`<h2>识别评估</h2><p class="intro">以人工确认结果为参照，缺少建议计为未命中。已排除上传时指定项目的 ${q.preset} 份和未经复核的自动归档。</p>
+    <div class="body"><div class="quality-head"><div><b>${q.total.n}</b>人工核对</div><div><b>${pct(q.total.both,q.total.n)}</b>项目与类型均命中</div>
+    <div><b>${q.total.missing}</b>建议不完整</div><div><b>${pct(q.operations.undone,q.operations.n)}</b>全部归档撤销率</div></div>
+    ${q.total.n ? ["来源","判断方式","确认类型"].map((label,i)=>`<table class="table"><thead><tr><th>${label}</th><th>样本</th><th>项目命中</th><th>类型命中</th><th>均命中</th></tr></thead><tbody>${group([q.sources,q.methods,q.kinds][i])}</tbody></table>`).join("") :
+    '<p class="note">还没有人工确认的样本。完成复核后，这里会按来源、判断方式和确认类型显示命中率。</p>'}
+    <p class="note">撤销率按撤销过的归档操作数除以总归档操作数计算。撤销原因可能包括改名、重做或归属错误。</p></div>`,()=>true,"完成");
+  $(".sheet",bd).classList.add("wide-sheet");
+  $("[data-x]",bd).hidden=true;
+}
+function privacyHtml(s) {
+  const option = (id,key,title,detail)=>`<div class="row"><div class="grow"><div>${title}</div><div class="desc">${detail}</div></div>
+    <label class="switch"><input type="checkbox" id="${id}" data-setting="${key}" ${s[key] ? "checked":""}><span></span></label></div>`;
+  return `<div class="group-title">${ic("person")}隐私与本地检索</div><div class="group">
+    ${option("private-all","local_only","仅本地处理","暂停 Jev 和 DeepSeek，包括标题、摘要与连接测试。已发出的请求无法撤回。")}
+    ${option("session-only","session_secrets","仅在本次运行中记住密钥和解压密码","开启后从当前设置文件移除已保存的凭据，退出后需要重新输入。旧版备份不变。")}
+    <div class="row"><div class="grow">在线分析范围<div class="desc">启用在线模型后可能发送文件名、目录、客户与候选项目信息、正文开头和 OCR 文字。新调用只记录服务、耗时与结果状态。</div></div><button class="btn" id="clear-ai">清空调用记录</button></div>
+    ${option("text-index","fulltext_enabled","本地全文检索","在本机数据库保存可提取的正文，每份最多 25 万字。关闭后清空正文索引，原文件与摘要保留。")}
+    <div class="row"><div class="grow" id="idx-progress">正在读取索引状态…</div><button class="btn" id="rebuild-index">重建索引</button></div></div>`;
+}
+function indexLine(d) {
+  return !d.enabled ? "正文索引已关闭" : `已处理 ${d.processed} / ${d.total} 份 · ${d.searchable} 份可检索 · ${d.errors} 份异常`;
+}
+async function syncIndex() {
+  const label=$("#idx-progress");
+  if (!label) return;
+  try {
+    const d=await api("/api/index");
+    if (!label.isConnected) return;
+    label.textContent=indexLine(d);
+    $("#rebuild-index").disabled=!d.enabled;
+    if (d.enabled && d.processed<d.total) setTimeout(()=>{if(label.isConnected)syncIndex();},1500);
+  } catch(e){label.textContent=e.message;}
+}
 
 /* ---------------------------------------------------------------- 启动 */
 (async function init() {

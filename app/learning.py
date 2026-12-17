@@ -107,7 +107,7 @@ def tokens(text: str) -> Set[str]:
 
 
 class History:
-    """已归档文件的检索索引；文件有变化时自动重建。"""
+    """已归档文件的检索索引；新文件增量加入，撤销或改动识别字段后重建。"""
 
     TEXT_CHARS = 160
     MIN_SIM = 0.45
@@ -115,36 +115,31 @@ class History:
     def __init__(self, db: DB):
         self.db = db
         self.lock = threading.RLock()
-        self.sig: Tuple = ()
+        self.revision = -1
+        self.last_id = 0
         self.docs: List[Dict] = []
-        self.idf: Dict[str, float] = {}
-
-    def _signature(self) -> Tuple:
-        r = self.db.one("SELECT COUNT(*) n, MAX(id) m, SUM(CASE WHEN state IN ('archived','superseded') THEN 1 ELSE 0 END) a "
-                        "FROM files") or {}
-        return (r.get("n"), r.get("m"), r.get("a"))
+        self.postings = defaultdict(set)
 
     def refresh(self) -> None:
         with self.lock:
-            sig = self._signature()
-            if sig == self.sig:
-                return
+            if self.revision != self.db.history_revision:
+                self.revision = self.db.history_revision
+                self.last_id = 0
+                self.docs.clear()
+                self.postings.clear()
             rows = self.db.q("""SELECT f.id, f.project_id, f.doc_type, f.original_name, f.title, f.snippet,
                                 j.method FROM files f LEFT JOIN jobs j ON j.id=f.job_id
-                                WHERE f.state IN ('archived','superseded') AND f.project_id IS NOT NULL""")
-            docs, df = [], defaultdict(int)
+                                WHERE f.id>? AND f.state IN ('archived','superseded')
+                                AND f.project_id IS NOT NULL ORDER BY f.id""", (self.last_id,))
             for r in rows:
                 name_t = tokens(r["original_name"] or "") | tokens(r["title"] or "")
                 text_t = tokens((r["snippet"] or "")[: self.TEXT_CHARS])
                 for t in name_t | text_t:
-                    df[t] += 1
-                docs.append({"id": r["id"], "project_id": r["project_id"], "doc_type": r["doc_type"],
-                             "name": r["original_name"] or "", "manual": (r["method"] or "") == "人工",
-                             "name_t": name_t, "text_t": text_t})
-            n = max(1, len(docs))
-            self.idf = {t: math.log(1 + n / c) for t, c in df.items()}
-            self.docs = docs
-            self.sig = sig
+                    self.postings[t].add(len(self.docs))
+                self.docs.append({"id": r["id"], "project_id": r["project_id"], "doc_type": r["doc_type"],
+                                  "name": r["original_name"] or "", "manual": (r["method"] or "") == "人工",
+                                  "name_t": name_t, "text_t": text_t})
+                self.last_id = r["id"]
 
     def _cos(self, a: Set[str], b: Set[str]) -> float:
         if not a or not b:
@@ -152,13 +147,17 @@ class History:
         common = a & b
         if not common:
             return 0.0
-        dflt = math.log(1 + max(1, len(self.docs)))
-        w = lambda t: self.idf.get(t, dflt) ** 2  # noqa: E731
+        def w(t):
+            return math.log(1 + len(self.docs) / max(1, len(self.postings.get(t, ())))) ** 2
         dot = sum(w(t) for t in common)
         return dot / math.sqrt(sum(w(t) for t in a) * sum(w(t) for t in b))
 
     def suggest(self, file_name: str, folder: str, text: str, allowed: Optional[Set[int]] = None) -> Optional[Dict]:
-        self.refresh()
+        with self.lock:
+            self.refresh()
+            return self._suggest(file_name, folder, text, allowed)
+
+    def _suggest(self, file_name, folder, text, allowed):
         if not self.docs:
             return None
         q_name = tokens(file_name) | tokens(folder or "")
@@ -166,7 +165,11 @@ class History:
         if not q_name and not q_text:
             return None
         scored = []
-        for d in self.docs:
+        candidates = set()
+        for token in q_name | q_text:
+            candidates.update(self.postings.get(token, ()))
+        for pos in sorted(candidates):
+            d = self.docs[pos]
             if allowed is not None and d["project_id"] not in allowed:
                 continue
             ns = self._cos(q_name, d["name_t"])

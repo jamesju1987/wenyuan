@@ -320,4 +320,270 @@ class Risks(Base):
         self.assertEqual((d["current_version"], d["status"]), ("V0.1", "草稿"))
 
 
-unittest.main(defaultTest="Flow")
+
+class Release(Base):
+    def test_batch_and_quality(self):
+        p = self.project("PRJ-2026-821")
+        start = self.api("quality")["preset"]
+        items = []
+        for n in (1, 2):
+            j = self.upload(f"花园材料{n}.txt", f"bulk{n}".encode(), "pending_review", project_id=p["id"])
+            items.append(dict(job_id=j["id"], project_id=p["id"], doc_type="PM-MOM",
+                              title=f"花园纪要{n}", expected_sha=j["sha256"]))
+        result = self.post("review/preview", items=items)
+        self.assertEqual(result["success"], 2, result)
+        for item, row in zip(items, result["items"]):
+            item["expected_document"] = row["preview"]["expected_document"]
+        result = self.post("review/confirm", items=items + items[:1])
+        self.assertEqual(result["success"], 2, result)
+        self.assertFalse(result["items"][-1]["ok"])
+        self.assertEqual(self.api("quality")["preset"], start + 2)
+
+    def test_delivery_rules(self):
+        p = self.project("PRJ-2026-822")
+        jobs = [self.upload("PRJ-2026-822_" + name + ".txt", f"delivery{n}".encode(), "archived")
+                for n,name in enumerate(["会议纪要","项目周报_草稿","人员清单","等保测评报告","等保测评报告"])]
+        ids = [j["file_id"] for j in jobs]
+        route = f"projects/{p['id']}/delivery"
+        for invalid in ([ids[1]], [ids[2]], [ids[3]], [], [ids[0],ids[0]]):
+            self.assertEqual(self.client.post("/api/"+route, json={"files":invalid}).status_code, 400)
+        pack = self.post(route, files=[ids[0],ids[2],ids[4]], allow_sensitive=True)
+        with zipfile.ZipFile(pack["path"]) as z:
+            self.assertEqual(len(z.namelist()), 4)
+            self.assertFalse(any("PRJ-" in name for name in z.namelist()))
+            self.assertEqual({z.read(n) for n in z.namelist() if n.endswith(".txt")},
+                             {b"delivery0",b"delivery2",b"delivery4"})
+            manifest = z.read("交付文件/文件清单.csv")
+            self.assertIn(hashlib.sha256(b"delivery4").hexdigest().encode(), manifest)
+
+    def test_version_compare(self):
+        p = self.project("PRJ-2026-823")
+        a = self.upload("PRJ-2026-823_等保测评报告.txt", b"compare1", "archived")
+        j = self.upload("未知资料甲.txt", b"compare2", "pending_review", project_id=p["id"])
+        body = dict(project_id=p["id"], doc_type="RPT-DJ", title=a["suggestion"]["title"])
+        plan = self.post("preview-name", **body, ext=".txt")
+        self.assertEqual(plan["previous"]["id"], a["file_id"])
+        self.assertEqual(plan["version"], "V1.1")
+        self.assertIsNone(self.post("preview-name", **body, independent=True)["previous"])
+        self.post(f"jobs/{j['id']}/confirm", **body, independent=True)
+        self.assertEqual(len(m.db.q("SELECT id FROM documents WHERE project_id=?", (p["id"],))), 2)
+
+    def test_private_and_volatile(self):
+        from unittest.mock import patch
+        p = self.post("projects",project_no="PRJ-2026-824",customer_short="紫苏",local_only=True)
+        self.post("settings",session_secrets=True,deepseek_enabled=True,deepseek_api_key="demo-private-key",
+                  archive_passwords=["demo-volatile"],jev_enabled=True,jev_api_key="demo-fake")
+        try:
+            with patch.object(m.ai, "deepseek_analyze") as ds, patch.object(m.ai, "jev_classify") as jev:
+                self.upload("文档私有.txt", b"local-sample", "pending_review", project_id=p["id"])
+                self.upload("孤立材料.txt", b"another-local", "unmatched")
+                self.post("settings",local_only=True)
+                self.assertEqual(self.client.post("/api/settings/test/deepseek").status_code, 400)
+                self.assertFalse(ds.called or jev.called)
+            self.assertNotIn("demo-",config.SETTINGS_FILE.read_text())
+            self.assertTrue(self.api("settings")["archive_passwords_count"])
+        finally:
+            self.post("settings",deepseek_enabled=False,deepseek_api_key="",jev_enabled=False,jev_api_key="",
+                      archive_passwords=[],session_secrets=False,local_only=False)
+            self.api(f"projects/{p['id']}", "PUT", json=dict(project_no=p["project_no"],
+                     customer_id=p["customer_id"], local_only=False))
+
+    def test_ai_log_redaction(self):
+        from unittest.mock import patch
+        p = self.project("PRJ-2026-825")
+        self.post("settings",deepseek_enabled=True,deepseek_api_key="dummy")
+        try:
+            with patch.object(m.ai, "deepseek_analyze", return_value=({"title":"示例标题"}, {"input":"私有正文"}, {}, 5)):
+                j = self.upload("示例项目周报.txt", b"ai-redaction", "archived", project_id=p["id"])
+            result = m.db.one("SELECT request,response FROM ai_calls WHERE job_id=?", (j["id"],))
+            self.assertEqual(result, {"request":"{}", "response":"{}"})
+            self.post("privacy/clear")
+            self.assertIsNone(m.db.one("SELECT id FROM ai_calls"))
+        finally:
+            self.post("settings",deepseek_enabled=False,deepseek_api_key="")
+
+    def test_text_search_and_reset(self):
+        p = self.project("PRJ-2026-826")
+        self.upload("测试报告会议纪要.txt", ("序言"*3200+"沧海明珠终章").encode(), "archived", project_id=p["id"])
+        def search(q,scope):
+            return self.api("search", params={"q":q,"scope":scope})
+        for attempt in range(2):
+            end = time.monotonic() + 10
+            while not search("沧海明珠","body") and time.monotonic() < end:
+                time.sleep(.05)
+            self.assertTrue(search("沧海明珠","body"))
+            self.assertTrue(search("明珠","body"))
+            self.assertTrue(search("明珠 终章","body"))
+            self.assertFalse(search("明珠 金凤","body"))
+            self.assertTrue(search("PRJ-2026-826 终章","all"))
+            self.assertFalse(search("沧海明珠","name"))
+            self.post("settings",fulltext_enabled=False)
+            self.assertFalse(search("沧海明珠","body"))
+            self.assertEqual(m.db.one("SELECT count(*) n FROM contents")["n"],0)
+            self.post("settings",fulltext_enabled=True)
+
+    def test_content_changed(self):
+        p = self.project("PRJ-2026-827")
+        j = self.upload("文档修改.txt", b"write-a", "pending_review", project_id=p["id"])
+        src = Path(j["staged_path"])
+        src.write_bytes(b"write-b")
+        response = self.client.post(f"/api/jobs/{j['id']}/confirm",
+                  json=dict(project_id=p["id"],doc_type="PM-MOM",expected_sha=j["sha256"]))
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(src.exists())
+        self.post(f"jobs/{j['id']}/rerun")
+        self.idle()
+        self.assertEqual(self.api("jobs")[0]["sha256"],hashlib.sha256(b"write-b").hexdigest())
+
+    def test_failed_move(self):
+        from unittest.mock import patch
+        p = self.project("PRJ-2026-828")
+        a = self.upload("PRJ-2026-828_等保测评报告.txt", b"move-a", "archived")
+        j = self.upload("文档移动.txt", b"move-b", "pending_review", project_id=p["id"])
+        insert = m.db.insert
+        def failure(table, row):
+            if table == "files":
+                raise OSError("模拟数据库写入失败")
+            return insert(table,row)
+        with patch.object(m.db, "insert",side_effect=failure), self.assertRaises(OSError):
+            m.pipeline.confirm(j["id"],dict(project_id=p["id"],doc_type="RPT-DJ",title=a["suggestion"]["title"]))
+        self.assertEqual(Path(a["staged_path"]).read_bytes(),b"move-a")
+        self.assertEqual(Path(j["staged_path"]).read_bytes(),b"move-b")
+        self.assertEqual(m.db.one("SELECT state FROM files WHERE id=?", (a["file_id"],))["state"], "archived")
+        self.assertFalse((config.DATA_DIR/"pending-move.json").exists())
+
+    def test_failed_migration(self):
+        self.project("PRJ-2026-829")
+        j = self.upload("PRJ-2026-829_会议纪要.txt", b"old-root", "archived")
+        old = config.root()
+        target = Path.home()/"不完整的库"
+        target.mkdir()
+        self.assertEqual(self.client.post("/api/settings",json={"archive_root":str(target)}).status_code,400)
+        self.assertEqual(old,config.root())
+        self.assertEqual(Path(j["staged_path"]).read_bytes(),b"old-root")
+
+    def test_crash_recovery(self):
+        import json
+        a,b = config.root()/"日志前",config.root()/"日志后"
+        b.write_bytes(b"journal")
+        log = config.DATA_DIR/"pending-move.json"
+        log.write_text(json.dumps(dict(token="demo",moves=[[str(a),str(b),hashlib.sha256(b"journal").hexdigest()]])))
+        m.storage.recover(m.db)
+        self.assertEqual(a.read_bytes(),b"journal")
+        self.assertFalse(log.exists())
+
+    def test_paging(self):
+        with m.db.atomic():
+            for i in range(250):
+                m.db.insert("jobs", dict(status="ignored",source="分页演练",original_name=f"分页{i}.txt"))
+        rows=[]
+        for offset in range(0,250,40):
+            page=self.api("jobs",params=dict(status="ignored",paged=True,offset=offset,limit=40))
+            self.assertGreaterEqual(page["total"],250)
+            rows.extend(x["id"] for x in page["items"])
+        self.assertGreaterEqual(len(set(rows)),250)
+
+
+    def test_quality_correction(self):
+        p = self.project("PRJ-2026-830")
+        before = self.api("quality")["total"]
+        old = config.get("auto_threshold")
+        try:
+            self.post("settings",auto_threshold=0.99)
+            j = self.upload("PRJ-2026-830_会议纪要.txt", b"verify-judgement", "pending_review")
+        finally:
+            self.post("settings",auto_threshold=old)
+        self.assertEqual(j["suggestion"]["doc_type"], "PM-MOM")
+        self.post(f"jobs/{j['id']}/confirm", project_id=p["id"], doc_type="RPT-DJ")
+        after = self.api("quality")["total"]
+        self.assertEqual([after[k]-before[k] for k in ("n","project","kind","both")], [1,1,0,0])
+        self.post(f"jobs/{j['id']}/undo")
+        self.assertEqual(self.api("quality")["total"], before)
+
+    def test_labeled_replay(self):
+        a = self.project("PRJ-2026-851")
+        b = self.post("projects",project_no="PRJ-2026-8512",customer_id=a["customer_id"],name="玉兰示例")
+        cases = [
+            ("prj-2026-8512_会议纪要.txt", "样本甲", b, "PM-MOM"),
+            ("PRJ-2026-851_项目周报.txt", "样本乙", a, "PM-WR"),
+            ("工作日报.txt", "项目编号PRJ-2026-8512主题", b, "PM-WR"),
+            ("等保测评报告.txt", "项目编号 PRJ-2026-851", a, "RPT-DJ"),
+            ("PRJ-2026-8512验收单.txt","样本丙", b, "ACC-SIGN"),
+        ]
+        for name, text, project, code in cases:
+            with self.subTest(name=name):
+                path = Path.home()/name
+                path.write_text(text)
+                sug = m.pipeline.analyze(path,m.Task(path=str(path)),0)
+                self.assertEqual((sug["project_id"],sug["doc_type"]),(project["id"],code))
+        old = config.get("auto_threshold")
+        try:
+            self.post("settings",auto_threshold=0.01)
+            j = self.upload("PRJ-2026-851_项目周报.txt", b"conflicting-preset", "pending_review", project_id=b["id"])
+            self.assertTrue(j["suggestion"]["conflicts"])
+            raw = bundle({**{f"PRJ-2026-851_项目周报{i}.txt":"内容" for i in range(65)},
+                          "PRJ-2026-8512_项目周报.txt":"另一项目"})
+            j = self.upload("例会纪要材料.zip",raw,"pending_review")
+            self.assertEqual(len(j["suggestion"]["conflicts"]),2)
+        finally:
+            self.post("settings",auto_threshold=old)
+
+    def test_stale_version(self):
+        p = self.project("PRJ-2026-832")
+        a = self.upload("PRJ-2026-832_等保测评报告.txt", b"stable-a", "archived")
+        body = dict(project_id=p["id"], doc_type="RPT-DJ", title=a["suggestion"]["title"],version="V1.0")
+        plan = self.post("preview-name", **body, ext=".txt")
+        self.assertEqual(plan["expected_file"], a["file_id"])
+        for n in (1,2):
+            j = self.upload(f"交接原件{n}.txt", f"stable-{n}".encode(), "pending_review", project_id=p["id"])
+            resp = self.client.post(f"/api/jobs/{j['id']}/confirm",json={**body,
+                **{k:v for k,v in plan.items() if k.startswith("expected_")}})
+            self.assertEqual(resp.status_code, 200 if n==1 else 400, resp.text[:200])
+        self.assertTrue(Path(j["staged_path"]).exists())
+
+    def test_history_increment(self):
+        p = self.project("PRJ-2026-831")
+        history = m.pipeline.history
+        name = "紫萱调度平台会议纪要.txt"
+        self.upload(name, b"history-first", "archived",project_id=p["id"])
+        self.assertEqual(history.suggest(name,"","",{p["id"]})["project_id"],p["id"])
+        old = history.docs[-1]
+        b = self.upload("蔷薇业务系统会议纪要.txt", b"history-next", "archived", project_id=p["id"])
+        history.refresh()
+        self.assertIs(history.docs[-2],old)
+        self.post(f"jobs/{b['id']}/undo")
+        history.refresh()
+        self.assertEqual(history.docs[-1]["id"],old["id"])
+        self.assertFalse(any(x["id"]==b["file_id"] for x in history.docs))
+
+
+class Benchmark(Base):
+    def test_catalog(self):
+        import statistics
+        import sys
+        m.index.stop()
+        p = self.project("PRJ-2026-900")
+        previous = 0
+        for count in (1000,10000,50000):
+            with m.db.atomic():
+                rows = [(p["id"], f"示例归档{i:06d}", str(config.root()/f"文件{i:06d}.txt")) for i in range(previous+1,count+1)]
+                m.db.conn.executemany("INSERT INTO files(project_id,title,archive_path) VALUES (?,?,?)", rows)
+                base = m.db.one("SELECT max(id) n FROM files")["n"]-len(rows)
+                m.db.conn.executemany("INSERT INTO contents(rowid,body) VALUES (?,?)",
+                    ((base+i, "模拟记录 流水号"+str(i+previous).zfill(6)) for i in range(1,len(rows)+1)))
+            previous = count
+            for scope,q in (("body",f"流水号{count:06d}"),("body","模拟记录 流水号"),("all",f"流水号{count:06d}")):
+                timings = []
+                for _ in range(3):
+                    t = time.perf_counter()
+                    result = self.api("search",params=dict(scope=scope,q=q,limit=80))
+                    timings.append((time.perf_counter()-t)*1000)
+                self.assertEqual(len(result), 80 if " " in q else 1)
+                self.assertEqual(result[0]["title"], f"示例归档{count:06d}")
+                print(count,scope,q,"median ms",round(statistics.median(timings),1))
+            if sys.platform == "darwin":
+                import resource
+                print("process peak MiB",round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1048576,1))
+
+
+unittest.main(defaultTest=["Flow","Risks","Release"])

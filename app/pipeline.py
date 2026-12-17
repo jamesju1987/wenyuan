@@ -19,7 +19,7 @@ from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import ai, archives, config, extract, learning, naming
+from . import storage, ai, archives, config, extract, learning, naming
 from . import projects as P
 from . import standards as S
 from .db import DB, loads, now
@@ -124,6 +124,7 @@ def biz_matches(biz: str, key: str) -> bool:
 class Pipeline:
     def __init__(self, db: DB):
         self.db = db
+        storage.recover(db)
         self.q: "queue.Queue[Task]" = queue.Queue()
         self.inflight: set = set()
         self.batch_projects: Dict[str, Tuple[int, float]] = {}
@@ -140,7 +141,7 @@ class Pipeline:
     def submit(self, task: Task) -> bool:
         key = os.path.abspath(task.path)
         with self.lock:
-            if key in self.inflight and task.rerun_job_id is None:
+            if key in self.inflight:
                 return False
             self.inflight.add(key)
         self.q.put(task)
@@ -242,7 +243,10 @@ class Pipeline:
         sha = sha256_of(src)
         if task.rerun_job_id:
             job_id = task.rerun_job_id
-            self.db.update("jobs", job_id, {"status": "processing", "error": ""})
+            previous = self.db.one("SELECT sha256 FROM jobs WHERE id=?", (job_id,))
+            if previous and previous["sha256"] != sha:
+                self._check_duplicate(job_id, sha)
+            self.db.update("jobs", job_id, {"status": "processing", "error": "", "sha256": sha, "size": size})
         else:
             job_id = self.db.insert("jobs", {
                 "original_name": src.name, "original_path": task.origin or str(src), "staged_path": str(src),
@@ -299,7 +303,7 @@ class Pipeline:
         conf = float(sug.get("confidence") or 0)
         self.db.update("jobs", job_id, {"suggestion": sug, "confidence": conf, "method": sug.get("method", "")})
         pconf = float(sug.get("project_conf") or 0)
-        if task.origin and not task.keep_unmatched and not sug.get("error") \
+        if task.origin and not task.keep_unmatched and not sug.get("error") and not sug.get("conflicts") \
                 and not (arch and (arch.get("mode") != "whole" or locked_pack)) \
                 and not (sug.get("project_id") and pconf >= review):
             # 来源（微信等）里认不出项目的文件：多半是私人文件，忽略；原文件还在原处，记录里可以「拿来归档」
@@ -309,11 +313,11 @@ class Pipeline:
             self._cleanup_inbox_dir(src.parent)
             return job_id
         try:
-            if sug.get("project_id") and sug.get("doc_type") and conf >= auto:
+            if not sug.get("conflicts") and sug.get("project_id") and sug.get("doc_type") and conf >= auto:
                 self.archive(job_id, src, sug, sug.get("method", "关键词"))
             else:
                 # 项目有把握、只是类型或其他字段拿不准 → 待复核；项目都没找到 → 未匹配
-                target_dir = config.review_dir() if (sug.get("project_id") and pconf >= review) else config.unmatched_dir()
+                target_dir = config.review_dir() if sug.get("conflicts") or (sug.get("project_id") and pconf >= review) else config.unmatched_dir()
                 status = "pending_review" if target_dir == config.review_dir() else "unmatched"
                 dst = src if src.parent == target_dir else naming.unique_path(target_dir / src.name)
                 if dst != src:
@@ -404,7 +408,8 @@ class Pipeline:
             info = extract.extract(src, ocr_enabled=bool(config.get("ocr_enabled")),
                                    pdf_pages=int(config.get("ocr_pdf_pages") or 2))
         text = info["text"]
-        projects = P.candidate_projects(self.db)
+        all_projects = P.list_projects(self.db, counts_needed=False)
+        projects = P.candidate_projects(self.db, all_projects)
         pmap = {p["id"]: p for p in projects}
         if task.preset_project_id and task.preset_project_id not in pmap:
             p = P.get_project(self.db, task.preset_project_id)
@@ -416,11 +421,15 @@ class Pipeline:
         if is_pack:   # 压缩包里的文件名和压缩包自己的名字一样有分量（「资料.zip」里的「青岚医疗渗透测试报告.docx」）
             hay_name += " " + " ".join(Path(n).name for n in info["archive_names"][:40])
         # 写明了项目编号的，结项很久的项目也要认（结项后才补回来的验收单、签字版很常见）
-        hay_no = f"{hay_name} {text[:3000]}"
-        for p in P.list_projects(self.db):
-            if p["id"] not in pmap and p["project_no"] and p["project_no"] in hay_no:
+        hay_no = "\n".join([hay_name, text[:3000], *info.get("archive_names", [])])
+        matched = self._numbers(hay_no, all_projects)
+        for p in matched:
+            if p["id"] not in pmap:
                 projects.append(p)
                 pmap[p["id"]] = p
+        conflicts = [p["project_no"] for p in matched] if len(matched) > 1 else []
+        if matched and task.preset_project_id in pmap and task.preset_project_id not in {p["id"] for p in matched}:
+            conflicts = [p["project_no"] for p in matched] + [pmap[task.preset_project_id]["project_no"]]
         evidence: List[str] = list(info.get("archive_evidence") or [])
         errors: List[str] = []
         is_pic = src.suffix.lower() in S.IMAGE_EXT
@@ -438,7 +447,15 @@ class Pipeline:
         packed = self._archive_type(src, info["archive_names"], info.get("archive_sizes") or {}, evidence) \
             if is_pack else None
         type_code, type_conf, type_rank, type_by = packed or self._keyword_type(src, text, evidence, info)
-        sig = self._keyword_project(hay_name, text, projects, task, evidence, type_code)
+        if matched and not task.preset_project_id:
+            p = matched[0]
+            sig = Signal(p["id"], 1.0, "项目编号", p["customer_id"], True)
+            evidence.append("出现项目编号 " + p["project_no"])
+        else:
+            sig = self._keyword_project(hay_name, text, projects, task, evidence, type_code)
+        if conflicts:
+            sig = Signal(None, 0, "多个项目编号", None, True, [p["id"] for p in matched])
+            evidence.insert(0, "多个项目编号，请人工确认：" + "、".join(conflicts[:8]))
         status_kw = self._keyword_status(src.name, text)
         # 拍照/扫描的授权书、验收单、合同等，默认就是签字盖章版
         if info.get("ocr") and text and not self._status_explicit(src.name) \
@@ -450,7 +467,7 @@ class Pipeline:
         type_code, type_conf = self._apply_rule_types(hay_name, sig, type_code, type_conf, evidence)
         type_by = self._by_change(type_by, t0, (type_code, type_conf), "规则")
         # 参考历史归档：相似文件沿用上次的项目和类型
-        if config.get("history_enabled"):
+        if config.get("history_enabled") and not conflicts:
             try:
                 hist = self.history.suggest(src.name, folder, text, set(pmap))
             except Exception:
@@ -467,6 +484,15 @@ class Pipeline:
         is_evidence = S.TYPE_MAP.get(type_code, {}).get("evidence") and type_conf >= 0.85
         use_ds = bool(config.get("deepseek_enabled") and config.get("deepseek_api_key")) and not is_evidence \
             and (text or not naming.is_garbage_title(archives.stem_of(src) if is_pack else src.stem))
+        # 有保密项目时，只有明确指定公开项目且无冲突才允许联网。
+        private = {p["id"] for p in all_projects if p.get("local_only")}
+        block = (config.get("local_only") or conflicts or
+                 (private and (task.preset_project_id not in pmap or task.preset_project_id in private
+                               or sig.project_id in private or any(p["id"] in private for p in matched))))
+        if block:
+            use_ds = use_jev = False
+            evidence.append("仅在本机识别，未调用在线模型")
+        projects = [p for p in projects if p["id"] not in private]
         # DeepSeek 也判断：关键词（含规则、历史）拿不准的那一项才问；给它全部候选项目，让它独立判断
         ds_judge = use_ds and config.get("deepseek_judge") is not False
         ask_p = bool(ds_judge and not sig.locked and sig.conf < auto and projects)
@@ -616,7 +642,7 @@ class Pipeline:
                                    "p": round(cand_probs.get(pid, 0), 3)})
         conf = round(min(sig.conf, type_conf), 3) if sig.project_id else 0.0
         return {
-            "project_id": sig.project_id, "project_conf": round(sig.conf, 3),
+            "conflicts": conflicts, "project_id": sig.project_id, "project_conf": round(sig.conf, 3),
             "project_by": sig.reason if sig.project_id else "",
             "doc_type": type_code, "type_conf": round(type_conf, 3), "type_by": type_by,
             "type_candidates": [{"code": k, "name": S.TYPE_MAP[k]["name"], "p": round(v, 3)}
@@ -876,6 +902,16 @@ class Pipeline:
         except ValueError:
             return task.batch_label or ""
 
+    @staticmethod
+    def _numbers(text, projects):
+        # 先匹配完整长号，避免短号提前命中。中文或下划线可紧邻编号。
+        by_no = {p["project_no"].lower(): p for p in projects if p["project_no"]}
+        if not by_no:
+            return []
+        choices = "|".join(re.escape(x) for x in sorted(by_no, key=len, reverse=True))
+        found = re.findall(r"(?<![a-z0-9])(?:" + choices + r")(?![a-z0-9])", text.lower())
+        return [by_no[x] for x in dict.fromkeys(found)]
+
     def _keyword_project(self, hay_name: str, text: str, projects: List[Dict], task: Task,
                          evidence: List[str], type_guess: str = "") -> Signal:
         sig = Signal()
@@ -887,12 +923,6 @@ class Pipeline:
         name_l = hay_name.lower()
         head = text[:3000]
         head_l = head.lower()
-        # 1. 精确项目编号
-        for p in projects:
-            no = p["project_no"]
-            if no.lower() in name_l or no in head:
-                evidence.append(f"出现项目编号 {no}")
-                return Signal(p["id"], 1.0, "项目编号", p["customer_id"], True)
         # 2. 规则（手动记住的 + 自动学习的），长的优先
         for r in self.db.q("SELECT * FROM rules WHERE enabled=1 AND COALESCE(kind,'project')='project' "
                            "ORDER BY LENGTH(pattern) DESC"):
@@ -1192,10 +1222,33 @@ class Pipeline:
 
     # ------------------------------------------------------------ 归档
     def archive(self, job_id: int, src: Path, f: Dict, method: str) -> int:
+        with storage.file_changes(self.db) as move:
+            return self._archive(job_id, src, f, method, move)
+
+    def _check_duplicate(self, job_id, sha):
+        if self.db.one("SELECT id FROM files WHERE sha256=? AND state IN ('archived','superseded')", (sha,)) or self.db.one(
+                "SELECT id FROM jobs WHERE id!=? AND sha256=? AND status IN ('pending_review','unmatched','unpacked')", (job_id, sha)):
+            raise ValueError("文件修改后与已有记录重复，请核对并移出重复件")
+
+    def _archive(self, job_id, src, f, method, move):
+        job = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if not job or job["status"] not in ("processing", "pending_review", "unmatched", "error", "duplicate"):
+            raise ValueError("任务状态已经改变，请刷新")
+        sha = sha256_of(src)
+        if sha != job["sha256"]:
+            if method != "人工" or f.get("expected_sha"):
+                raise ValueError("文件内容已变化，请重新识别后确认")
+            self._check_duplicate(job_id, sha)
+            f = {**f, "snippet": "", "summary": "", "sensitivity": "高"}
+            self.db.update("jobs", job_id, {"sha256": sha, "size": src.stat().st_size, "suggestion": {}})
+        if f.get("expected_sha") and f["expected_sha"] != sha:
+            raise ValueError("文件已变更，请刷新后复核")
         proj = P.get_project(self.db, int(f["project_id"]))
         if not proj:
             raise ValueError("项目不存在")
-        tdef = S.TYPE_MAP.get(f["doc_type"]) or S.TYPE_MAP["OTH-DOC"]
+        tdef = S.TYPE_MAP.get(f["doc_type"])
+        if not tdef or not tdef.get("enabled", True):
+            raise ValueError("请选择有效的交付物类型")
         pdir = P.ensure_project_dirs(self.db, self.db.one("SELECT * FROM projects WHERE id=?", (proj["id"],)))
         status = f.get("status") if f.get("status") in S.STATUSES else "正式"
         doc_date = f.get("doc_date") or date.today().isoformat()
@@ -1210,7 +1263,16 @@ class Pipeline:
             dest = naming.unique_path(pdir / S.EVIDENCE_DIR / f"{naming.date_compact(doc_date)}_{label}" / src.name)
             name = dest.name
         else:
-            doc = None if tdef.get("series") else self._find_document(proj["id"], f["doc_type"], title)
+            doc = None if tdef.get("series") or f.get("independent") else self._find_document(proj["id"], f["doc_type"], title)
+            if f.get("expected_document") is not None and (doc or {}).get("id", 0) != f["expected_document"]:
+                raise ValueError("将被替换的文档已变化，请重新预览")
+            if f.get("expected_version") is not None and (doc or {}).get("current_version", "") != f["expected_version"]:
+                raise ValueError("版本已变化，请重新预览")
+            if f.get("expected_file") is not None:
+                current = self.db.one("SELECT max(id) id FROM files WHERE document_id=? AND state='archived'",
+                                      (doc["id"],)) if doc else {}
+                if (current.get("id") or 0) != f["expected_file"]:
+                    raise ValueError("当前文件已更换，请重新预览")
             override = str(f.get("version") or "").strip().upper()
             if override and naming.VERSION_RE.match(override):
                 version = override
@@ -1226,10 +1288,13 @@ class Pipeline:
                     op_src = Path(old["archive_path"])
                     if op_src.exists():
                         hist = naming.unique_path(pdir / S.HISTORY_DIR / op_src.name)
-                        self._move(job_id, op_src, hist, "supersede", {"file_id": old["id"]})
+                        self._move(job_id, op_src, hist, "supersede", {"file_id": old["id"]},
+                                   move=move, expected=old["sha256"])
+                        if old["job_id"]:
+                            self._sync_job_path(old["job_id"], hist)
                         self.db.update("files", old["id"], {"state": "superseded", "archive_path": str(hist)})
                     else:
-                        self.db.update("files", old["id"], {"state": "superseded"})
+                        raise ValueError("待替换的旧版文件缺失，请先核对归档库")
                 self.db.update("documents", doc_id, {"current_version": version, "status": status,
                                                      "title": title, "updated_at": now()})
             else:
@@ -1238,7 +1303,7 @@ class Pipeline:
                                                       "created_at": now(), "updated_at": now()})
                 created_doc = True
         self._move(job_id, src, dest, "archive", {"document_id": doc_id, "created_doc": created_doc,
-                                                  "prev_version": prev_version})
+                                                  "prev_version": prev_version}, move=move, expected=sha)
         job = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,)) or {}
         file_id = self.db.insert("files", {
             "job_id": job_id, "document_id": doc_id, "project_id": proj["id"], "doc_type": f["doc_type"],
@@ -1246,13 +1311,15 @@ class Pipeline:
             "original_name": job.get("original_name") or src.name, "source": job.get("source") or "",
             "sha256": job.get("sha256") or sha256_of(dest), "size": dest.stat().st_size, "doc_date": doc_date,
             "title": title, "summary": f.get("summary") or "", "snippet": (f.get("snippet") or "")[:400],
-            "sensitivity": f.get("sensitivity") or "一般", "state": "archived", "created_at": now()})
+            "sensitivity": "高" if f["doc_type"] in S.SENSITIVE_TYPES else f.get("sensitivity") or "一般", "state": "archived", "created_at": now()})
         self.db.update("jobs", job_id, {
             "status": "archived", "file_id": file_id, "method": method, "decided_at": now(),
             "staged_path": str(dest),
             "result": {"name": dest.name, "path": str(dest), "project": proj["label"],
                        "stage": tdef["stage"], "version": version or "", "replaced": prev_version or ""}})
         if job.get("batch_id"):
+            if len(self.batch_projects) > 1024:
+                self.batch_projects = dict(list(self.batch_projects.items())[-512:])
             self.batch_projects[job["batch_id"]] = (proj["id"], time.time())
         return file_id
 
@@ -1313,6 +1380,8 @@ class Pipeline:
         if not merged.get("project_id") or not merged.get("doc_type"):
             raise ValueError("请选择项目和类型")
         merged["project_id"] = int(merged["project_id"])
+        if merged.get("conflicts") and not fields.get("project_id"):
+            raise ValueError("请明确选择项目")
         file_id = self.archive(job_id, src, merged, "人工")
         pattern = (remember or "").strip()
         if pattern:
@@ -1326,31 +1395,51 @@ class Pipeline:
             traceback.print_exc()
         return file_id, learned
 
+    def _sync_job_path(self, jid, target):
+        row = self.db.one("SELECT result FROM jobs WHERE id=?", (jid,))
+        if row:
+            result = loads(row["result"], {}) or {}
+            result["path"] = str(target)
+            self.db.update("jobs", jid, {"staged_path": str(target), "result": result})
+
     def undo(self, job_id: int) -> None:
+        with storage.file_changes(self.db) as move:
+            self._undo(job_id, move)
+
+    def _undo(self, job_id, move):
         job = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         if not job or job["status"] != "archived":
             raise ValueError("只有已归档的文件可以撤销")
         ops = self.db.q("SELECT * FROM operations WHERE job_id=? AND undone=0 ORDER BY id DESC", (job_id,))
+        current = self.db.one("SELECT * FROM files WHERE id=? AND state='archived'", (job["file_id"],))
+        if not current or not any(op["kind"] == "archive" for op in ops):
+            raise ValueError("只能撤销当前版本，请先撤销后续版本")
         staged = None
         for op in ops:
             data = loads(op["data"], {}) or {}
             if op["kind"] == "archive":
-                cur = Path(op["dst"])
+                cur = Path(current["archive_path"])
                 if not cur.exists():
                     raise ValueError(f"文件已被移动或删除：{cur.name}")
                 staged = naming.unique_path(config.review_dir() / job["original_name"])
                 staged.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(cur), str(staged))
+                move(cur, staged, current["sha256"])
                 if data.get("document_id"):
                     if data.get("created_doc"):
                         self.db.x("DELETE FROM documents WHERE id=?", (data["document_id"],))
                     elif data.get("prev_version"):
                         self.db.update("documents", data["document_id"], {"current_version": data["prev_version"]})
             elif op["kind"] == "supersede":
-                cur, back = Path(op["dst"]), Path(op["src"])
-                if cur.exists() and not back.exists():
-                    shutil.move(str(cur), str(back))
-                    self.db.update("files", data.get("file_id"), {"state": "archived", "archive_path": str(back)})
+                old = self.db.one("SELECT * FROM files WHERE id=?", (data["file_id"],))
+                cur, back = Path(old["archive_path"]), Path(op["src"])
+                if not cur.is_file() or back.exists():
+                    raise ValueError("旧版本缺失或原位置被占用，已停止撤销")
+                move(cur, back, old["sha256"])
+                self.db.update("files", old["id"], {"state": "archived", "archive_path": str(back)})
+                self.db.update("documents", old["document_id"], {"current_version": old["version"],
+                               "status": old["status"], "title": old["title"], "updated_at": now()})
+                if old["job_id"]:
+                    self._sync_job_path(old["job_id"], back)
             self.db.x("UPDATE operations SET undone=1 WHERE id=?", (op["id"],))
         if job.get("file_id"):
             self.db.update("files", job["file_id"], {"state": "undone"})
@@ -1373,19 +1462,24 @@ class Pipeline:
             self.db.update("jobs", job_id, {"staged_path": str(dst), "status": "processing"})
         # 文件被改名过：用新名字重新识别
         self.db.update("jobs", job_id, {"original_name": src.name} if src.name != job["original_name"] else {})
+        self.db.update("jobs", job_id, {"status": "processing"})
         self.submit(Task(path=str(src), source=job["source"], batch_id=job["batch_id"] or None,
                          rerun_job_id=job_id))
 
     # ------------------------------------------------------------ 工具
-    def _move(self, job_id: int, src: Path, dst: Path, kind: str, data: Optional[Dict] = None) -> None:
+    def _move(self, job_id: int, src: Path, dst: Path, kind: str, data: Optional[Dict] = None,
+              move=None, expected=None) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         make_writable(src)              # 只读文件跨盘移动时删不掉原件
-        shutil.move(str(src), str(dst))
+        if move:
+            move(src, dst, expected)
+        else:
+            shutil.move(str(src), str(dst))
         self.db.insert("operations", {"job_id": job_id, "kind": kind, "src": str(src), "dst": str(dst),
                                       "data": data or {}, "created_at": now()})
 
     def _log_ai(self, job_id: int, provider: str, req: Dict, resp: Dict, ms: int, ok: bool) -> None:
-        self.db.insert("ai_calls", {"job_id": job_id, "provider": provider, "request": req, "response": resp,
+        self.db.insert("ai_calls", {"job_id": job_id, "provider": provider, "request": {}, "response": {},
                                     "ms": ms, "ok": 1 if ok else 0, "created_at": now()})
 
     def _cleanup_inbox_dir(self, d: Path) -> None:

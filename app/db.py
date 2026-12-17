@@ -1,6 +1,7 @@
 """SQLite 元数据库：客户、项目、交付物、文件版本、处理任务、操作记录、规则。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 import threading
@@ -156,6 +157,11 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.lock = threading.RLock()
+        self.writes = threading.RLock()
+        self.in_group = False
+        self.path = path
+        self.history_revision = 0
+        self.index_event = threading.Event()
         with self.lock:
             self.conn.executescript(SCHEMA)
             self.conn.commit()
@@ -163,6 +169,14 @@ class DB:
 
     def _migrate(self) -> None:
         """旧版数据库升级：只增加字段，不改动已有数据。"""
+        if not any(r["name"] == "local_only" for r in self.q("PRAGMA table_info(projects)")):
+            self.x("ALTER TABLE projects ADD COLUMN local_only INTEGER DEFAULT 0")
+        self.x("CREATE INDEX IF NOT EXISTS ix_versions ON files(document_id,state)")
+        self.x("CREATE INDEX IF NOT EXISTS ix_project_files ON files(project_id,state)")
+        self.x("CREATE INDEX IF NOT EXISTS ix_job_sha ON jobs(sha256,status)")
+        self.x("CREATE INDEX IF NOT EXISTS ix_documents ON documents(project_id,doc_type)")
+        self.x("CREATE INDEX IF NOT EXISTS ix_job_ops ON operations(job_id,undone)")
+        self.x("CREATE TABLE IF NOT EXISTS completed_moves(token TEXT PRIMARY KEY)")
         cols = {r["name"] for r in self.q("PRAGMA table_info(rules)")}
         if "kind" not in cols:
             self.x("ALTER TABLE rules ADD COLUMN kind TEXT DEFAULT 'project'")
@@ -181,19 +195,53 @@ class DB:
     def x(self, sql: str, args: tuple = ()) -> int:
         with self.lock:
             cur = self.conn.execute(sql, args)
-            self.conn.commit()
+            if not self.in_group:
+                self.conn.commit()
             return cur.lastrowid
+
+    @contextmanager
+    def atomic(self):
+        with self.lock:
+            if self.in_group:
+                yield
+                return
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.in_group = True
+            try:
+                yield
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+            finally:
+                self.in_group = False
+
+    def backup(self, target):
+        with self.lock:
+            dest = sqlite3.connect(str(target))
+            try:
+                self.conn.backup(dest)
+            finally:
+                dest.close()
 
     def insert(self, table: str, row: Dict[str, Any]) -> int:
         cols = list(row.keys())
         sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})"
-        return self.x(sql, tuple(_enc(row[c]) for c in cols))
+        result = self.x(sql, tuple(_enc(row[c]) for c in cols))
+        if table == "files":
+            self.index_event.set()
+        return result
 
     def update(self, table: str, row_id: int, changes: Dict[str, Any]) -> None:
         if not changes:
             return
         sets = ",".join(f"{k}=?" for k in changes)
         self.x(f"UPDATE {table} SET {sets} WHERE id=?", tuple(_enc(v) for v in changes.values()) + (row_id,))
+        if table == "files":
+            if changes.keys() & {"project_id", "doc_type", "original_name", "title", "snippet", "job_id"} or (
+                    "state" in changes and changes["state"] != "superseded"):
+                self.history_revision += 1
+            self.index_event.set()
 
 
 def _enc(v: Any) -> Any:

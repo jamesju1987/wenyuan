@@ -252,12 +252,18 @@ class Mover:
             if other and other != f["id"] and f["state"] in ("archived", "superseded"):
                 ch["state"] = "merged"           # 同一个文件已经有记录了
             db.update("files", f["id"], ch)
-        for j in db.q("SELECT id, staged_path FROM jobs WHERE staged_path IS NOT NULL AND staged_path != ''"):
-            sp = j["staged_path"]
-            if sp.startswith(prefixes):
-                new = remap(sp)
-                if new != sp:
-                    db.update("jobs", j["id"], {"staged_path": new})
+        for table, columns in (("jobs", ("original_path", "staged_path")),
+                               ("operations", ("src", "dst"))):
+            for row in db.q("SELECT id," + ",".join(columns) + (",result" if table == "jobs" else "") + " FROM " + table):
+                changes = {k: remap(row[k]) for k in columns if row[k] and row[k].startswith(prefixes)}
+                if table == "jobs":
+                    result = loads(row["result"], {}) or {}
+                    for key in ("path", "existing_path", "kept"):
+                        if result.get(key) and result[key].startswith(prefixes):
+                            result[key] = remap(result[key])
+                            changes["result"] = result
+                if changes:
+                    db.update(table, row["id"], changes)
         self.maps.clear()
 
 

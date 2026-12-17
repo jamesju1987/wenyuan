@@ -46,6 +46,7 @@ class InboxWatcher:
         self.lock = threading.RLock()
         self.observer = None
         self.running = False
+        self.stop_signal = threading.Event()
         self.path: Optional[Path] = None
         self._last_scan = 0.0
         self._thread: Optional[threading.Thread] = None
@@ -58,6 +59,7 @@ class InboxWatcher:
         config.ensure_system_dirs()
         self.path = config.inbox()
         self.running = True
+        self.stop_signal = threading.Event()
         if HAS_WATCHDOG:
             try:
                 self.observer = Observer()
@@ -65,12 +67,15 @@ class InboxWatcher:
                 self.observer.start()
             except Exception:
                 self.observer = None
-        self._thread = threading.Thread(target=self._loop, name="inbox-watcher", daemon=True)
+        self._thread = threading.Thread(target=self._loop, args=(self.stop_signal,), name="inbox-watcher", daemon=True)
         self._thread.start()
         self.scan_now()
 
     def stop(self) -> None:
         self.running = False
+        self.stop_signal.set()
+        with self.lock:
+            self.pending.clear()
         if self.observer:
             try:
                 self.observer.stop()
@@ -120,9 +125,8 @@ class InboxWatcher:
         self._last_scan = time.time()
         return n
 
-    def _loop(self) -> None:
-        while self.running:
-            time.sleep(1.0)
+    def _loop(self, stop_signal) -> None:
+        while self.running and not stop_signal.wait(1.0):
             try:
                 if time.time() - self._last_scan > self.RESCAN_SECONDS:
                     self.scan_now()

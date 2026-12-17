@@ -290,6 +290,7 @@ class SourceWatcher:
         self.lock = threading.RLock()
         self.observer = None
         self.running = False
+        self.stop_signal = threading.Event()
         self.sources: List[Dict] = []
         self._last_scan = 0.0
         self.imported = 0
@@ -300,6 +301,7 @@ class SourceWatcher:
         if not self.sources or not config.get("watch_enabled"):
             return
         self.running = True
+        self.stop_signal = threading.Event()
         if HAS_WATCHDOG:
             try:
                 self.observer = Observer()
@@ -308,10 +310,13 @@ class SourceWatcher:
                 self.observer.start()
             except Exception:
                 self.observer = None
-        threading.Thread(target=self._loop, name="source-watcher", daemon=True).start()
+        threading.Thread(target=self._loop, args=(self.stop_signal,), name="source-watcher", daemon=True).start()
 
     def stop(self) -> None:
         self.running = False
+        self.stop_signal.set()
+        with self.lock:
+            self.pending.clear()
         if self.observer:
             try:
                 self.observer.stop()
@@ -378,10 +383,9 @@ class SourceWatcher:
         st = p.stat()
         return row["size"] == st.st_size and abs(float(row["mtime"] or 0) - st.st_mtime) < 2
 
-    def _loop(self) -> None:
+    def _loop(self, stop_signal) -> None:
         self.scan_now()
-        while self.running:
-            time.sleep(1.0)
+        while self.running and not stop_signal.wait(1.0):
             try:
                 if time.time() - self._last_scan > self.RESCAN_SECONDS:
                     self.scan_now()

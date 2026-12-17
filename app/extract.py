@@ -92,6 +92,7 @@ def _docx(path: Path, out: Dict, limit: int) -> None:
 
     d = docx.Document(str(path))
     parts: List[str] = []
+    length = 0
     for i, p in enumerate(d.paragraphs):
         t = p.text.strip()
         if not t:
@@ -101,11 +102,14 @@ def _docx(path: Path, out: Dict, limit: int) -> None:
         if not out["cover_title"] and i < 40 and ("title" in style or "标题" in style or "heading" in style):
             if 2 <= len(t) <= 50:
                 out["cover_title"] = t
-        if sum(len(x) for x in parts) > limit:
+        length += len(t)
+        if length > limit:
             break
-    if sum(len(x) for x in parts) < limit:
-        for table in d.tables[:5]:
-            for row in table.rows[:30]:
+    if length < limit:
+        for table in d.tables[:5 if limit <= 4000 else None]:
+            for row in table.rows[:30 if limit <= 4000 else None]:
+                if length >= limit:
+                    break
                 cells = []
                 for c in row.cells:
                     ct = c.text.strip()
@@ -113,6 +117,7 @@ def _docx(path: Path, out: Dict, limit: int) -> None:
                         cells.append(ct)
                 if cells:
                     parts.append(" | ".join(cells))
+                    length += len(parts[-1])
     out["text"] = "\n".join(parts)
     try:
         out["meta_title"] = (d.core_properties.title or "").strip()
@@ -126,9 +131,9 @@ def _xlsx(path: Path, out: Dict, limit: int) -> None:
     wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
     parts: List[str] = []
     total = 0
-    for ws in wb.worksheets[:4]:
+    for ws in wb.worksheets[:4 if limit <= 4000 else None]:
         parts.append(f"[工作表] {ws.title}")
-        for row in ws.iter_rows(max_row=80, values_only=True):
+        for row in ws.iter_rows(max_row=80 if limit <= 4000 else None, values_only=True):
             vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
             if vals:
                 line = " | ".join(vals)
@@ -177,18 +182,21 @@ def _pdf(path: Path, out: Dict, limit: int) -> None:
     except Exception:
         pass
     parts: List[str] = []
-    for page in r.pages[:4]:
+    length = 0
+    for page in r.pages[:4 if limit <= 4000 else None]:
         try:
             parts.append(page.extract_text() or "")
         except Exception:
             continue
-        if sum(len(x) for x in parts) > limit:
+        length += len(parts[-1])
+        if length > limit:
             break
     out["text"] = "\n".join(parts)
 
 
 def _read_text(path: Path, limit: int) -> str:
-    raw = path.read_bytes()[: limit * 4]
+    with path.open("rb") as stream:
+        raw = stream.read(limit * 4)
     for enc in ("utf-8", "gb18030", "utf-16"):
         try:
             return raw.decode(enc)

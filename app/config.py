@@ -1,6 +1,7 @@
 """配置：保存在程序目录 data/settings.json，所有路径由此推导。"""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import shutil
@@ -25,6 +26,9 @@ ARCHIVE_KEEP_NAME = "_原始压缩包"
 SYSTEM_DIRS = [INBOX_NAME, REVIEW_NAME, UNMATCHED_NAME, DUPLICATE_NAME, TEMPLATE_NAME, ARCHIVE_KEEP_NAME]
 
 DEFAULTS: Dict[str, Any] = {
+    "local_only": False,
+    "session_secrets": False,
+    "fulltext_enabled": True,
     "archive_root": str(Path.home() / "项目归档库"),
     "inbox_dir": "",                 # 留空 = 归档库下的 _收件箱
     "watch_enabled": True,
@@ -113,18 +117,23 @@ def adopt_previous_data() -> str:
         if candidates:
             old = candidates[0]
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            src = sqlite3.connect(str(old / DB_FILE.name))
-            dst = sqlite3.connect(str(DB_FILE))
-            with dst:
+            if (old / "pending-move.json").exists():
+                raise RuntimeError("请先在原程序目录完成上一次文件移动的恢复")
+            tmp = DB_FILE.with_suffix(".adopting")
+            with closing(sqlite3.connect(str(old / DB_FILE.name))) as src, closing(sqlite3.connect(str(tmp))) as dst:
                 src.backup(dst)
-            src.close()
-            dst.close()
+                if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                    raise RuntimeError("数据库副本校验失败")
             if (old / SETTINGS_FILE.name).exists() and not SETTINGS_FILE.exists():
-                shutil.copy2(old / SETTINGS_FILE.name, SETTINGS_FILE)
+                settings_copy = SETTINGS_FILE.with_suffix(".adopting")
+                shutil.copy2(old / SETTINGS_FILE.name, settings_copy)
+                json.loads(settings_copy.read_text("utf-8"))
+                settings_copy.replace(SETTINGS_FILE)
+            tmp.replace(DB_FILE)
             PREVIOUS_DATA = str(old)
             print(f"接着使用上一次的数据：{old}")
     except Exception as e:
-        print("沿用上一次的数据失败：", e)
+        raise RuntimeError(f"沿用上一次的数据失败，已停止启动。请保留旧库并检查：{e}") from e
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(str(DATA_DIR), "utf-8")
@@ -167,13 +176,21 @@ def update(changes: Dict[str, Any]) -> Dict[str, Any]:
     with _lock:
         if not _settings:
             load()
+        next_settings = dict(_settings)
         for k, v in changes.items():
             if k in DEFAULTS:
-                _settings[k] = v
+                next_settings[k] = v
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(_settings, ensure_ascii=False, indent=2), "utf-8")
+        persisted = dict(next_settings)
+        if persisted.get("session_secrets"):
+            for k in ("deepseek_api_key", "jev_api_key", "archive_passwords"):
+                persisted.pop(k, None)
+        tmp.write_text(json.dumps(persisted, ensure_ascii=False, indent=2), "utf-8")
+        if os.name != "nt":
+            tmp.chmod(0o600)
         tmp.replace(SETTINGS_FILE)
+        _settings.update(next_settings)
         return dict(_settings)
 
 

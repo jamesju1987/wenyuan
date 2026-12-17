@@ -57,12 +57,15 @@ def project_dir(p: Dict, c: Optional[Dict] = None, db: Optional[DB] = None) -> P
     return customer_dir(c) / p["dir_name"]
 
 
-def list_projects(db: DB) -> List[Dict]:
+def list_projects(db: DB, counts_needed=True, pid=None) -> List[Dict]:
     rows = db.q("""SELECT p.*, c.short_name AS customer_short, c.full_name AS customer_full,
                    c.code AS customer_code, c.aliases AS customer_aliases, c.dir_name AS customer_dir
-                   FROM projects p JOIN customers c ON c.id=p.customer_id ORDER BY p.id DESC""")
+                   FROM projects p JOIN customers c ON c.id=p.customer_id """ +
+                ("WHERE p.id=? " if pid is not None else "") + "ORDER BY p.id DESC", (pid,) if pid is not None else ())
     counts = {r["project_id"]: r["n"] for r in db.q(
-        "SELECT project_id, COUNT(*) n FROM files WHERE state='archived' GROUP BY project_id")}
+        "SELECT project_id, COUNT(*) n FROM files WHERE state='archived' " +
+        ("AND project_id=? " if pid is not None else "") + "GROUP BY project_id",
+        (pid,) if pid is not None else ())} if counts_needed else {}
     for r in rows:
         r["aliases"] = loads(r.pop("customer_aliases"), [])
         r["keywords"] = loads(r["keywords"], [])
@@ -71,19 +74,19 @@ def list_projects(db: DB) -> List[Dict]:
     return rows
 
 
-def candidate_projects(db: DB) -> List[Dict]:
+def candidate_projects(db: DB, projects=None) -> List[Dict]:
     """进行中，或结项不超过 N 天的项目。"""
     days = int(config.get("recent_project_days") or 90)
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     out = []
-    for p in list_projects(db):
+    for p in projects if projects is not None else list_projects(db):
         if p["status"] != "已结项" or not p["end_date"] or p["end_date"] >= cutoff:
             out.append(p)
     return out
 
 
 def get_project(db: DB, pid: int) -> Optional[Dict]:
-    for p in list_projects(db):
+    for p in list_projects(db, pid=pid):
         if p["id"] == pid:
             return p
     return None
@@ -123,15 +126,10 @@ def _rename_tree(db: DB, old: Path, new: Path) -> None:
             shutil.move(str(old), str(new))
         except OSError as e:
             raise ValueError(f"无法重命名目录「{old.name}」：其中可能有文件正在被打开，请关闭后重试（{e.strerror or e}）")
-    old_s, new_s = str(old), str(new)
-    for f in db.q("SELECT id, archive_path FROM files"):
-        ap = f["archive_path"] or ""
-        if ap == old_s or ap.startswith(old_s + os.sep) or ap.startswith(old_s + "/"):
-            db.update("files", f["id"], {"archive_path": new_s + ap[len(old_s):]})
-    for j in db.q("SELECT id, staged_path FROM jobs WHERE status='archived'"):
-        sp = j["staged_path"] or ""
-        if sp.startswith(old_s + os.sep) or sp.startswith(old_s + "/"):
-            db.update("jobs", j["id"], {"staged_path": new_s + sp[len(old_s):]})
+    from .tidy import Mover
+    mv = Mover()
+    mv.maps.append((str(old), str(new), True))
+    mv.apply(db)
 
 
 # ---------------------------------------------------------------- 增改
@@ -239,6 +237,8 @@ def save_project(db: DB, data: Dict, pid: Optional[int] = None, replace_aliases:
         "start_date": _norm_date(data.get("start_date")), "end_date": _norm_date(data.get("end_date")),
         "keywords": split_list(data.get("keywords")), "dir_name": f"{project_no}_{short}",
     }
+    if data.get("local_only") is not None:
+        row["local_only"] = int(bool(data["local_only"]))
     if pid:
         old = db.one("SELECT * FROM projects WHERE id=?", (pid,))
         old_c = db.one("SELECT * FROM customers WHERE id=?", (old["customer_id"],))

@@ -23,7 +23,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import __version__, ai, config, doctypes, naming, ocr, tidy, winsys
+from .archives import suffix_of as delivery_suffix
+from . import catalog, delivery, storage, __version__, ai, config, doctypes, naming, ocr, tidy, winsys
 from . import sources as SRC
 from . import projects as P
 from . import standards as S
@@ -37,6 +38,7 @@ config.load()
 db = DB(config.DB_FILE)
 doctypes.load(db)          # 自定义类型、追加的关键词
 pipeline = Pipeline(db)
+index = catalog.Catalog(db)
 watcher = InboxWatcher(pipeline)
 source_watcher = SRC.SourceWatcher(pipeline, db)
 KEY_FIELDS = ("jev_api_key", "deepseek_api_key")
@@ -58,7 +60,9 @@ async def lifespan(_app: FastAPI):
     except Exception as e:
         print("恢复临时文件失败：", e)
     threading.Thread(target=pipeline.fix_readonly_archive, name="fix-readonly", daemon=True).start()
+    index.start()
     yield
+    index.stop()
     watcher.stop()
     source_watcher.stop()
 
@@ -144,8 +148,8 @@ def state():
         "watcher": watcher.status(),
         "sources": len(source_watcher.sources) if source_watcher.running else 0,
         "queue": pipeline.queue_size(),
-        "ai": {"jev": bool(config.get("jev_enabled") and config.get("jev_api_key")),
-               "deepseek": bool(config.get("deepseek_enabled") and config.get("deepseek_api_key")),
+        "ai": {"jev": bool(not config.get("local_only") and config.get("jev_enabled") and config.get("jev_api_key")),
+               "deepseek": bool(not config.get("local_only") and config.get("deepseek_enabled") and config.get("deepseek_api_key")),
                "ocr": bool(config.get("ocr_enabled") and ocr.ready())},
         "ocr": ocr.status(),
         "previous_data": config.PREVIOUS_DATA,
@@ -178,6 +182,9 @@ def get_settings():
 
 
 class SettingsIn(BaseModel):
+    local_only: Optional[bool] = None
+    session_secrets: Optional[bool] = None
+    fulltext_enabled: Optional[bool] = None
     archive_root: Optional[str] = None
     inbox_dir: Optional[str] = None
     watch_enabled: Optional[bool] = None
@@ -224,7 +231,33 @@ def save_settings(body: SettingsIn):
         changes.pop("source_unmatched")
     if "archive_mode" in changes and changes["archive_mode"] not in ("whole", "unpack"):
         changes.pop("archive_mode")
-    config.update(changes)
+    if ("archive_root" in changes or "inbox_dir" in changes):
+        root = Path(changes.get("archive_root", str(config.root()))).expanduser().resolve()
+        custom = changes.get("inbox_dir", config.get("inbox_dir"))
+        if custom:
+            folder = Path(custom).expanduser()
+            if not folder.is_absolute() or folder.resolve() == root or folder.resolve() in root.parents:
+                raise ValueError("收件箱不能是归档库或它的上级目录")
+            if root in folder.resolve().parents and folder.resolve() != root / config.INBOX_NAME:
+                raise ValueError("库内收件箱只能使用默认的 _收件箱")
+    if "archive_root" in changes:
+        if not body.archive_root.strip() or not Path(changes["archive_root"]).is_absolute():
+            raise ValueError("请选择完整的归档库路径")
+        watcher.stop()
+        source_watcher.stop()
+        try:
+            with db.writes, pipeline.lock:
+                if pipeline.inflight or pipeline.queue_size():
+                    raise ValueError("正在归档，请等队列处理完再迁移")
+                storage.change_root(db, changes)
+        except BaseException:
+            watcher.start()
+            source_watcher.start()
+            raise
+    else:
+        config.update(changes)
+    if "fulltext_enabled" in changes:
+        index.reset()
     if restart:
         P.ensure_all_dirs(db)
         watcher.start()
@@ -257,6 +290,8 @@ def pick_folder():
 
 @app.post("/api/settings/test/{provider}")
 def test_provider(provider: str):
+    if config.get("local_only") and provider != "ocr":
+        raise ValueError("仅本地处理已开启，联网测试已暂停")
     if provider == "jev":
         return ai.test_jev()
     if provider == "deepseek":
@@ -321,6 +356,7 @@ def types_delete(code: str):
 
 
 class NameIn(BaseModel):
+    independent: bool = False
     project_id: Optional[int] = None
     doc_type: str = "OTH-DOC"
     title: str = ""
@@ -341,13 +377,17 @@ def preview_name(body: NameIn):
     if t.get("evidence"):
         return {"name": "（证据文件保留原名）", "path": f"{proj['customer_dir']}/{proj['dir_name']}/{S.EVIDENCE_DIR}/",
                 "valid": True, "version": "", "title": title}
+    doc = None if t.get("series") or body.independent else pipeline._find_document(proj["id"], body.doc_type, title)
+    previous = db.one("""SELECT id,archive_name,archive_path,status,version,doc_date,size FROM files
+                      WHERE document_id=? AND state='archived' ORDER BY id DESC LIMIT 1""", (doc["id"],)) if doc else None
     version = (body.version or "").strip().upper()
     if not naming.VERSION_RE.match(version):
-        doc = None if t.get("series") else pipeline._find_document(proj["id"], body.doc_type, title)
         version = naming.next_version(doc["current_version"] if doc else None, body.status)
     name = naming.build_name(proj["project_no"], body.doc_type, title, version, body.status, body.doc_date, body.ext)
     return {"name": name, "path": f"{proj['customer_dir']}/{proj['dir_name']}/{t['stage']}/", "valid": naming.validate_name(name),
-            "version": version, "title": title}
+            "version": version, "title": title, "previous": previous,
+            "expected_file": (previous or {}).get("id", 0),
+            "expected_document": (doc or {}).get("id", 0), "expected_version": (doc or {}).get("current_version", "")}
 
 
 # ---------------------------------------------------------------- 客户与项目
@@ -365,6 +405,7 @@ def customers_list():
 
 
 class ProjectIn(BaseModel):
+    local_only: Optional[bool] = None
     project_no: str
     name: str = ""
     short_name: str = ""
@@ -382,16 +423,18 @@ class ProjectIn(BaseModel):
 
 @app.post("/api/projects")
 def project_create(body: ProjectIn):
-    p = P.save_project(db, body.model_dump())
-    a = tidy.adopt_project_folders(db, {p["id"]})      # 归档库里已有这个项目编号的旧文件夹：接上
-    if a["folders"]:
-        p["adopted"] = a
-    return p
+    with db.writes:
+        p = P.save_project(db, body.model_dump())
+        a = tidy.adopt_project_folders(db, {p["id"]})      # 归档库里已有这个项目编号的旧文件夹：接上
+        if a["folders"]:
+            p["adopted"] = a
+        return p
 
 
 @app.put("/api/projects/{pid}")
 def project_update(pid: int, body: ProjectIn):
-    return P.save_project(db, body.model_dump(), pid, replace_aliases=True)
+    with db.writes:
+        return P.save_project(db, body.model_dump(), pid, replace_aliases=True)
 
 
 class CustomerIn(BaseModel):
@@ -402,18 +445,20 @@ class CustomerIn(BaseModel):
 
 @app.put("/api/customers/{cid}")
 def customer_update(cid: int, body: CustomerIn):
-    c = P.update_customer(db, cid, body.short_name, body.full_name, body.aliases)
-    c["aliases"] = loads(c["aliases"], [])
-    return c
+    with db.writes:
+        c = P.update_customer(db, cid, body.short_name, body.full_name, body.aliases)
+        c["aliases"] = loads(c["aliases"], [])
+        return c
 
 
 @app.post("/api/projects/import")
 async def project_import(file: UploadFile = File(...)):
     content = await file.read()
-    created, updated, errors = P.import_table(db, file.filename or "import.csv", content)
-    a = tidy.adopt_project_folders(db)     # 同一项目编号的旧文件夹（换过数据库留下的）并到正式目录
-    return {"created": created, "updated": updated, "errors": errors[:20],
-            "adopted": a["folders"], "registered": a["registered"]}
+    with db.writes:
+        created, updated, errors = P.import_table(db, file.filename or "import.csv", content)
+        a = tidy.adopt_project_folders(db)     # 同一项目编号的旧文件夹（换过数据库留下的）并到正式目录
+        return {"created": created, "updated": updated, "errors": errors[:20],
+                "adopted": a["folders"], "registered": a["registered"]}
 
 
 # ---------------------------------------------------------------- 整理重复客户
@@ -435,11 +480,12 @@ class TidyIn(BaseModel):
 
 @app.post("/api/tidy/merge")
 def tidy_merge(body: TidyIn):
-    if pipeline.queue_size():
-        raise HTTPException(409, "正在归档文件，等收件箱处理完再整理")
-    r = tidy.merge(db, [g.model_dump() for g in body.groups], body.reindex)
-    P.ensure_all_dirs(db)
-    return r
+    with db.writes:
+        if pipeline.queue_size():
+            raise HTTPException(409, "正在归档文件，等收件箱处理完再整理")
+        r = tidy.merge(db, [g.model_dump() for g in body.groups], body.reindex)
+        P.ensure_all_dirs(db)
+        return r
 
 
 @app.get("/api/projects/template.csv")
@@ -450,30 +496,22 @@ def project_template():
 
 @app.post("/api/projects/{pid}/package")
 def project_package(pid: int):
-    proj = P.get_project(db, pid)
-    if not proj:
-        raise HTTPException(404, "项目不存在")
-    pdir = config.root() / proj["customer_dir"] / proj["dir_name"]
-    out_dir = pdir / S.PACKAGE_DIR
-    out_dir.mkdir(parents=True, exist_ok=True)
-    zpath = naming.unique_path(out_dir / f"{proj['project_no']}_归档包_{date.today():%Y%m%d}.zip")
-    manifest = io.StringIO()
-    w = csv.writer(manifest)
-    w.writerow(["相对路径", "大小(字节)", "SHA-256", "版本", "状态"])
-    info = {f["archive_path"]: f for f in db.q("SELECT * FROM files WHERE project_id=?", (pid,))}
-    count = 0
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
-        for fp in sorted(pdir.rglob("*")):
-            if fp.is_dir() or S.PACKAGE_DIR in fp.relative_to(pdir).parts or fp.name.startswith("."):
-                continue
-            rel = fp.relative_to(pdir)
-            h = hashlib.sha256(fp.read_bytes()).hexdigest()
-            rec = info.get(str(fp), {})
-            w.writerow([str(rel), fp.stat().st_size, h, rec.get("version", ""), rec.get("status", "")])
-            z.write(fp, f"{pdir.name}/{rel}")
-            count += 1
-        z.writestr(f"{pdir.name}/文件清单.csv", "﻿" + manifest.getvalue())
-    return {"path": str(zpath), "name": zpath.name, "files": count}
+    return delivery.package(db, pid)
+
+
+class DeliveryIn(BaseModel):
+    files: List[int]
+    allow_sensitive: bool = False
+
+
+@app.get("/api/projects/{pid}/delivery")
+def delivery_options(pid: int):
+    return delivery.options(db, pid)
+
+
+@app.post("/api/projects/{pid}/delivery")
+def make_delivery(pid: int, body: DeliveryIn):
+    return delivery.package(db, pid, body.files, body.allow_sensitive)
 
 
 # ---------------------------------------------------------------- 文件投放
@@ -690,17 +728,23 @@ def _job_view(j: Dict) -> Dict:
 
 
 @app.get("/api/jobs")
-def jobs(status: str = "", limit: int = 100):
-    if status:
-        sts = tuple(status.split(","))
-        rows = db.q(f"SELECT * FROM jobs WHERE status IN ({','.join('?' * len(sts))}) ORDER BY id DESC LIMIT ?",
-                    sts + (limit,))
-    else:
-        rows = db.q("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
-    return [_job_view(j) for j in rows]
+def jobs(status: str = "", limit: int = 100, offset: int = 0, paged: bool = False):
+    sts = tuple(status.split(",")) if status else ()
+    where = " WHERE status IN (" + ",".join("?" * len(sts)) + ")" if sts else ""
+    rows = db.q("SELECT * FROM jobs" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
+                sts + (min(500, max(1, limit)), max(0, offset)))
+    items = [_job_view(j) for j in rows]
+    if paged:
+        return {"items": items, "total": db.one("SELECT count(*) n FROM jobs" + where, sts)["n"]}
+    return items
 
 
 class ConfirmIn(BaseModel):
+    independent: bool = False
+    expected_sha: Optional[str] = None
+    expected_document: Optional[int] = None
+    expected_version: Optional[str] = None
+    expected_file: Optional[int] = None
     project_id: Optional[int] = None
     doc_type: Optional[str] = None
     title: Optional[str] = None
@@ -717,45 +761,107 @@ class UnpackIn(BaseModel):
 
 @app.post("/api/jobs/{job_id}/unpack")
 def job_unpack(job_id: int, body: UnpackIn):
-    return {"count": pipeline.unpack_job(job_id, body.password, body.remember)}
+    with db.writes:
+        return {"count": pipeline.unpack_job(job_id, body.password, body.remember)}
 
 
 @app.post("/api/jobs/{job_id}/peek")
 def job_peek(job_id: int, body: UnpackIn):
-    """整包归档的加密压缩包：输入密码，看里面的文件重新识别。"""
-    if not body.password:
-        raise HTTPException(400, "请输入密码")
-    pipeline.repeek(job_id, body.password, body.remember)
-    return {"ok": True}
+    with db.writes:
+        """整包归档的加密压缩包：输入密码，看里面的文件重新识别。"""
+        if not body.password:
+            raise HTTPException(400, "请输入密码")
+        pipeline.repeek(job_id, body.password, body.remember)
+        return {"ok": True}
 
 
 @app.post("/api/jobs/{job_id}/reimport")
 def job_reimport(job_id: int):
-    """来源里被忽略的文件：从原位置再复制一份，放进待复核/未匹配。"""
-    job = db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
-    if not job or job["status"] != "ignored":
-        raise HTTPException(400, "只有被忽略的文件可以拿来归档")
-    orig = Path(job["original_path"] or "")
-    if not orig.is_file():
-        raise HTTPException(400, "原文件已经不在了（可能被微信清理了）")
-    stage = naming.unique_path(config.inbox() / ".来源" / "拿来归档" / orig.name)
-    stage.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(str(orig), str(stage))
-    db.update("jobs", job_id, {"staged_path": str(stage), "status": "processing"})
-    pipeline.submit(Task(path=str(stage), source=job["source"], origin=str(orig), keep_unmatched=True,
-                         rerun_job_id=job_id))
-    return {"ok": True}
+    with db.writes:
+        """来源里被忽略的文件：从原位置再复制一份，放进待复核/未匹配。"""
+        job = db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if not job or job["status"] != "ignored":
+            raise HTTPException(400, "只有被忽略的文件可以拿来归档")
+        orig = Path(job["original_path"] or "")
+        if not orig.is_file():
+            raise HTTPException(400, "原文件已经不在了（可能被微信清理了）")
+        stage = naming.unique_path(config.inbox() / ".来源" / "拿来归档" / orig.name)
+        stage.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(orig), str(stage))
+        db.update("jobs", job_id, {"staged_path": str(stage), "status": "processing"})
+        pipeline.submit(Task(path=str(stage), source=job["source"], origin=str(orig), keep_unmatched=True,
+                             rerun_job_id=job_id))
+        return {"ok": True}
+
+
+class BatchItem(ConfirmIn):
+    job_id: int
+
+
+class BatchIn(BaseModel):
+    items: List[BatchItem]
+
+
+@app.post("/api/review/{action}")
+def review_batch(action: str, body: BatchIn):
+    if action not in ("preview", "confirm", "rerun") or not 1 <= len(body.items) <= 200:
+        raise ValueError("每批请提交 1 至 200 条记录")
+    results = []
+    seen = set()
+    for item in body.items:
+        jid = item.job_id
+        entry = {"job_id": jid}
+        try:
+            if jid in seen:
+                raise ValueError("同批任务重复")
+            seen.add(jid)
+            with db.writes:
+                job = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+                if not job or job["status"] not in PENDING:
+                    raise ValueError("已处理或找不到记录")
+                path = pipeline.locate(job)
+                if not path:
+                    raise ValueError("文件缺失")
+                entry["name"] = path.name
+                if action == "rerun":
+                    pipeline.rerun(jid)
+                else:
+                    if not item.project_id or item.doc_type not in S.TYPE_MAP:
+                        raise ValueError("请指定有效项目与类型")
+                    if not item.expected_sha or item.expected_sha != job["sha256"]:
+                        raise ValueError("请刷新后重新预览")
+                    if action == "preview":
+                        if storage.digest(path) != item.expected_sha:
+                            raise ValueError("文件已改变，请重新识别")
+                        defaults = loads(job["suggestion"], {}) or {}
+                        fields = {k: v for k, v in item.model_dump().items() if v not in ("", None)}
+                        fields = {**defaults, **fields, "ext": delivery_suffix(path)}
+                        entry["preview"] = preview_name(NameIn.model_validate(fields))
+                        if not entry["preview"]["path"]:
+                            raise ValueError("项目已失效")
+                    else:
+                        if not S.TYPE_MAP[item.doc_type].get("evidence") and item.expected_document is None:
+                            raise ValueError("请先预览")
+                        fields = item.model_dump(exclude={"job_id", "remember"})
+                        fid, _ = pipeline.confirm(jid, fields, item.remember or "")
+                        entry["file_id"] = fid
+            entry["ok"] = True
+        except Exception as e:
+            entry.update(ok=False, error=str(e)[:300])
+        results.append(entry)
+    return {"items": results, "success": sum(x["ok"] for x in results)}
 
 
 @app.post("/api/jobs/{job_id}/confirm")
 def job_confirm(job_id: int, body: ConfirmIn):
-    fields = body.model_dump()
-    remember = fields.pop("remember") or ""
-    fid, learned = pipeline.confirm(job_id, fields, remember)
-    for item in learned.get("learned", []):
-        item["text"] = _rule_text(item)
-    return {"file_id": fid, "learned": learned.get("learned", []), "disabled": learned.get("disabled", []),
-            "job": _job_view(db.one("SELECT * FROM jobs WHERE id=?", (job_id,)))}
+    with db.writes:
+        fields = body.model_dump()
+        remember = fields.pop("remember") or ""
+        fid, learned = pipeline.confirm(job_id, fields, remember)
+        for item in learned.get("learned", []):
+            item["text"] = _rule_text(item)
+        return {"file_id": fid, "learned": learned.get("learned", []), "disabled": learned.get("disabled", []),
+                "job": _job_view(db.one("SELECT * FROM jobs WHERE id=?", (job_id,)))}
 
 
 def _rule_text(r: Dict) -> str:
@@ -774,16 +880,18 @@ def job_undo(job_id: int):
 
 @app.post("/api/jobs/{job_id}/rerun")
 def job_rerun(job_id: int):
-    pipeline.rerun(job_id)
-    return {"ok": True}
+    with db.writes:
+        pipeline.rerun(job_id)
+        return {"ok": True}
 
 
 @app.post("/api/jobs/{job_id}/dismiss")
 def job_dismiss(job_id: int):
-    r = pipeline.dismiss(job_id)
-    if r["path"]:
-        r["rel"] = rel_of(r["path"])
-    return r
+    with db.writes:
+        r = pipeline.dismiss(job_id)
+        if r["path"]:
+            r["rel"] = rel_of(r["path"])
+        return r
 
 
 @app.get("/api/rules")
@@ -879,15 +987,19 @@ def file_detail(path: str):
 
 
 @app.get("/api/search")
-def search(q: str, limit: int = 80):
+def search(q: str, limit: int = 80, scope: str = "all", offset: int = 0):
     q = q.strip()
     if not q:
         return []
-    terms = [t.lower() for t in q.replace("　", " ").split(" ") if t]
-    rows = db.q("""SELECT f.*, p.project_no, p.short_name AS project_short, p.name AS project_name, p.biz_line,
-                   c.short_name AS customer_short, c.full_name AS customer_full, c.aliases AS customer_aliases
-                   FROM files f LEFT JOIN projects p ON p.id=f.project_id LEFT JOIN customers c ON c.id=p.customer_id
-                   WHERE f.state IN ('archived','superseded')""")
+    terms = q.lower().split()
+    if len(terms) > 12 or len(q) > 256:
+        raise ValueError("请精简为 12 个以内的关键词，最多 256 字")
+    if scope not in ("all", "name", "body"):
+        raise ValueError("未知搜索范围")
+    if scope == "body":
+        return _search_view(index.page(terms, min(500, max(1, limit)), max(0, offset)))
+    matches = [index.body_hits(t) if scope != "name" else {} for t in terms]
+    rows = catalog.candidates(db, terms, matches, scope)
     scored = []
     for r in rows:
         tname = S.TYPE_MAP.get(r.get("doc_type") or "", {}).get("name", "")
@@ -896,8 +1008,13 @@ def search(q: str, limit: int = 80):
         long = [r.get("summary"), r.get("snippet"), r.get("project_name"), r.get("customer_full"),
                 r.get("biz_line"), " ".join(loads(r.get("customer_aliases"), []) or [])]
         total = 0.0
-        for t in terms:
+        for t, hits in zip(terms, matches):
+            excerpt = hits.get(r["id"])
+            if excerpt:
+                r.setdefault("excerpt", excerpt)
             best = max([fuzzy_score(t, s, fuzzy=True) for s in short] + [0.6 * fuzzy_score(t, s, fuzzy=False) for s in long])
+            if excerpt:
+                best = max(best, 1.9)
             if best <= 0:
                 total = 0
                 break
@@ -905,14 +1022,62 @@ def search(q: str, limit: int = 80):
         if total > 0:
             scored.append((total, r["id"], r))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    out = []
-    for _, _, r in scored[:limit]:
+    start = max(0, offset)
+    return _search_view([r for _, _, r in scored[start:start + min(500, max(1, limit))]])
+
+
+def _search_view(rows):
+    for r in rows:
         r["rel"] = rel_of(r["archive_path"])
         r["type_name"] = S.TYPE_MAP.get(r.get("doc_type") or "", {}).get("name", "")
         for k in ("customer_aliases", "snippet"):
             r.pop(k, None)
-        out.append(r)
-    return out
+    return rows
+
+
+@app.get("/api/index")
+def index_status():
+    return index.status()
+
+
+@app.post("/api/index/rebuild")
+def rebuild_index():
+    index.reset()
+    return index.status()
+
+
+@app.post("/api/privacy/clear")
+def clear_ai():
+    db.x("DELETE FROM ai_calls")
+    return {"ok": True}
+
+
+@app.get("/api/quality")
+def quality():
+    # 人工确认记录提供参照。没有建议的样本单列，不能把自动处理当成正确。
+    samples = db.q("""SELECT f.project_id,f.doc_type,j.suggestion,j.source FROM files f
+                   JOIN jobs j ON j.id=f.job_id WHERE f.state IN ('archived','superseded') AND j.method='人工'""")
+    def blank():
+        return dict(n=0, project=0, kind=0, both=0, missing=0)
+    total, sources, methods, kinds = blank(), {}, {}, {}
+    preset = 0
+    for row in samples:
+        sug = loads(row["suggestion"], {}) or {}
+        if sug.get("project_by") == "上传时指定":
+            preset += 1
+            continue
+        a = sug.get("project_id") == row["project_id"]
+        b = sug.get("doc_type") == row["doc_type"]
+        for group in (total, sources.setdefault(row["source"] or "其他", blank()),
+                      kinds.setdefault(row["doc_type"] or "其他", blank()),
+                      methods.setdefault(sug.get("method") or "无建议", blank())):
+            group["n"] += 1
+            group["project"] += int(a)
+            group["kind"] += int(b)
+            group["both"] += int(a and b)
+            group["missing"] += int(not sug.get("project_id") or not sug.get("doc_type"))
+    ops = db.one("SELECT COUNT(*) AS n, COALESCE(SUM(undone),0) AS undone FROM operations WHERE kind='archive'")
+    return dict(total=total, preset=preset, sources=sources, methods=methods, kinds=kinds, operations=ops)
 
 
 def fuzzy_score(term: str, text: Optional[str], fuzzy: bool = True) -> float:
@@ -993,7 +1158,7 @@ def _asset_token() -> str:
 
 
 @app.get("/")
-def index():
+def index_page():
     v = _asset_token()
     html = (STATIC / "index.html").read_text("utf-8")
     html = html.replace('"/static/app.js"', f'"/static/app.js?v={v}"').replace('"/static/style.css"', f'"/static/style.css?v={v}"')
