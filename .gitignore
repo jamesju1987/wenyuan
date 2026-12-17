@@ -12,3 +12,5 @@ data/
 .coverage
 
 .dev/
+
+Thumbs.db
