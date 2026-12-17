@@ -531,3 +531,7 @@ input[type=checkbox] { accent-color:var(--accent); vertical-align: middle; }
 .quality-head ~ table { margin-top:14px; width:100%; }
 #ack-line { margin: 12px 0; color:var(--red); }
 @media(prefers-color-scheme:dark){ .was { color:#ffb55f; } }
+
+.switch input:disabled + span { opacity: .45; cursor: not-allowed; }
+#st-gemini-res { overflow-wrap: anywhere; }
+.chip { overflow-wrap: anywhere; }

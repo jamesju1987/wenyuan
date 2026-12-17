@@ -34,6 +34,9 @@ DEFAULTS: Dict[str, Any] = {
     "watch_enabled": True,
     "auto_threshold": 0.90,          # ≥ 该值自动归档
     "review_threshold": 0.60,        # < 该值进入 _未匹配
+    "gemini_enabled": False,
+    "gemini_consensus": False,
+    "gemini_api_key": "",  # 仅在当前进程使用
     "jev_enabled": False,
     "jev_api_key": "",
     "jev_endpoint": "https://api.typesafe.ai/v1/systemone",
@@ -156,6 +159,7 @@ def load() -> Dict[str, Any]:
                 data.update(json.loads(SETTINGS_FILE.read_text("utf-8")))
             except Exception:
                 pass
+        data.pop("gemini_api_key", None)
         _settings = data
         return dict(_settings)
 
@@ -183,6 +187,7 @@ def update(changes: Dict[str, Any]) -> Dict[str, Any]:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp = SETTINGS_FILE.with_suffix(".tmp")
         persisted = dict(next_settings)
+        persisted.pop("gemini_api_key", None)
         if persisted.get("session_secrets"):
             for k in ("deepseek_api_key", "jev_api_key", "archive_passwords"):
                 persisted.pop(k, None)

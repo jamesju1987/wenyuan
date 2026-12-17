@@ -1,4 +1,4 @@
-"""分拣流水线：去重 → 抽取 → 关键词快判 → Jev 判断 + DeepSeek 分析 → 置信度分流 → 重命名归档。"""
+"""分拣流水线：去重 → 抽取 → 关键词快判 → Gemini 或 Jev 判断 + DeepSeek 分析 → 置信度分流 → 重命名归档。"""
 from __future__ import annotations
 
 import difflib
@@ -19,7 +19,7 @@ from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import storage, ai, archives, config, extract, learning, naming
+from . import storage, ai, gemini, archives, config, extract, learning, naming
 from . import projects as P
 from . import standards as S
 from .db import DB, loads, now
@@ -313,7 +313,7 @@ class Pipeline:
             self._cleanup_inbox_dir(src.parent)
             return job_id
         try:
-            if not sug.get("conflicts") and sug.get("project_id") and sug.get("doc_type") and conf >= auto:
+            if not sug.get("review_required") and not sug.get("conflicts") and sug.get("project_id") and sug.get("doc_type") and conf >= auto:
                 self.archive(job_id, src, sug, sug.get("method", "关键词"))
             else:
                 # 项目有把握、只是类型或其他字段拿不准 → 待复核；项目都没找到 → 未匹配
@@ -479,8 +479,9 @@ class Pipeline:
                 type_by = self._by_change(type_by, t0, (type_code, type_conf), "历史归档")
 
         auto = float(config.get("auto_threshold"))
-        use_jev = bool(config.get("jev_enabled") and config.get("jev_api_key")) and (
-            sig.conf < auto or type_conf < auto)
+        google = bool(config.get("gemini_enabled"))
+        uncertain = sig.conf < auto or type_conf < auto
+        use_jev = uncertain and not google and bool(config.get("jev_enabled") and config.get("jev_api_key"))
         is_evidence = S.TYPE_MAP.get(type_code, {}).get("evidence") and type_conf >= 0.85
         use_ds = bool(config.get("deepseek_enabled") and config.get("deepseek_api_key")) and not is_evidence \
             and (text or not naming.is_garbage_title(archives.stem_of(src) if is_pack else src.stem))
@@ -494,29 +495,50 @@ class Pipeline:
             evidence.append("仅在本机识别，未调用在线模型")
         projects = [p for p in projects if p["id"] not in private]
         # DeepSeek 也判断：关键词（含规则、历史）拿不准的那一项才问；给它全部候选项目，让它独立判断
-        ds_judge = use_ds and config.get("deepseek_judge") is not False
+        # 选中 Gemini 后不把同一分类任务再交给其他服务。已启用的 DeepSeek 仍可生成标题。
+        use_google = google and uncertain and not block
+        if google and type_code in S.SENSITIVE_TYPES:
+            use_google = use_ds = False
+            evidence.append("本机已标为高敏，跳过在线分析")
+        if use_google and not gemini.key():
+            use_google = False
+            evidence.append("Gemini 未配置密钥，沿用本地判断")
+        ds_judge = not google and use_ds and config.get("deepseek_judge") is not False
         ask_p = bool(ds_judge and not sig.locked and sig.conf < auto and projects)
         ask_t = bool(ds_judge and type_conf < auto)
-        limit = int(config.get("text_chars_for_ai") or 1500)
+        limit = max(0, min(6000, int(config.get("text_chars_for_ai") or 0)))
         snippet = text[:limit]
 
-        jev_candidates = projects
+        decision_candidates = projects
         if sig.customer_id and not sig.locked:
             same = [p for p in projects if p["customer_id"] == sig.customer_id]
             if same:
-                jev_candidates = same
+                decision_candidates = same
         cust_short = pmap[sig.project_id]["customer_short"] if sig.project_id in pmap else ""
 
+        google_res = None
         jev_res: Dict = {}
         ds_res: Dict = {}
         with ThreadPoolExecutor(max_workers=2) as ex:
-            fj = ex.submit(ai.jev_classify, src.name, folder, snippet, jev_candidates, not sig.locked) if use_jev else None
+            fg = ex.submit(gemini.classify, src.name, snippet, [] if sig.locked else decision_candidates,
+                           sig.project_id) if use_google else None
+            fj = ex.submit(ai.jev_classify, src.name, folder, snippet, decision_candidates, not sig.locked) if use_jev else None
             if ask_p or ask_t:
                 fd = ex.submit(ai.deepseek_analyze, src.name, snippet, "", "", 40,
                                projects if ask_p else None, ask_t, folder)
             else:
                 fd = ex.submit(ai.deepseek_analyze, src.name, snippet, cust_short,
                                S.TYPE_MAP.get(type_code, {}).get("name", "")) if use_ds else None
+            if fg:
+                try:
+                    answers, ms = fg.result()
+                    google_res = gemini.evaluate(answers, sig, pmap, type_code, type_conf, status_kw,
+                                                 self._status_explicit(src.name))
+                    self._log_ai(job_id, "gemini", {}, {}, ms, True)
+                except Exception as e:
+                    msg = str(e) if isinstance(e, ai.AIError) else "判断失败，已保留本地结果"
+                    errors.append(f"Gemini：{msg}")
+                    self._log_ai(job_id, "gemini", {}, {}, 0, False)
             if fj:
                 try:
                     answers, body, resp, ms = fj.result()
@@ -536,6 +558,15 @@ class Pipeline:
 
         method = "关键词"
         cand_probs: Dict[int, float] = {}
+        if google_res:
+            method = gemini.NAME
+            evidence.insert(0, google_res["note"])
+            status_kw = google_res["status"]
+            if type_code != google_res["code"] or type_conf != google_res["type_conf"]:
+                type_by = gemini.NAME if not type_conf else type_by + " + Gemini 印证"
+            type_code, type_conf = google_res["code"], google_res["type_conf"]
+            type_rank = google_res["types"]
+            cand_probs = google_res["projects"]
         # ---- 合并项目判断
         if jev_res.get("project"):
             choice, p, ranked = ai.choice_top(jev_res["project"])
@@ -599,6 +630,8 @@ class Pipeline:
             if st in S.STATUSES and p >= 0.6 and not self._status_explicit(src.name):
                 status = st
         sensitivity = "高" if type_code in S.SENSITIVE_TYPES else "一般"
+        if google_res and google_res["sensitive"]:
+            sensitivity = "高"
         if jev_res.get("sensitive", {}).get("type") == "noul" and float(jev_res["sensitive"].get("noul", 0)) >= 0.5:
             sensitivity = "高"
 
@@ -642,6 +675,7 @@ class Pipeline:
                                    "p": round(cand_probs.get(pid, 0), 3)})
         conf = round(min(sig.conf, type_conf), 3) if sig.project_id else 0.0
         return {
+            **({"gemini": google_res["prediction"], "review_required": google_res["review"]} if google_res else {}),
             "conflicts": conflicts, "project_id": sig.project_id, "project_conf": round(sig.conf, 3),
             "project_by": sig.reason if sig.project_id else "",
             "doc_type": type_code, "type_conf": round(type_conf, 3), "type_by": type_by,

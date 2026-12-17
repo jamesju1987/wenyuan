@@ -1,4 +1,4 @@
-"""用已知的 1.6.4 原包和本地构建的新版包，在一次性目录验证升级。"""
+"""用已知的 1.6.4 或 1.8.0 原包和本地构建的新版包，在一次性目录验证升级。"""
 import hashlib
 import os
 import subprocess
@@ -17,7 +17,7 @@ assert home.name.startswith("wenyuan-upgrade-")
 client = TestClient(m.app, headers={"X-Guidang":"1"})
 '''
 SEED = COMMON + '''
-assert m.__version__ == "1.6.4"
+assert m.__version__ == "OLD_VERSION"
 m.config.update(dict(archive_root=str(home/"样例库"), watch_enabled=False, ocr_enabled=False))
 with client:
     r=client.post("/api/projects",json=dict(project_no="PRJ-2026-981", name="示例",customer_short="银杉"))
@@ -30,12 +30,13 @@ with client:
     assert m.db.one("SELECT count(*) n FROM files WHERE state='superseded'")["n"]==1
 '''
 VERIFY = COMMON + '''
-assert m.__version__ == "1.8.0"
+assert m.__version__ == "1.9.0"
 with client:
     state=client.get("/api/state").json()
     assert Path(state["root"])==home/"样例库"
     assert Path(state["previous_data"])==home/"旧版"/"文渊"/"data"
-    assert "1.8.0" in client.get("/").text or state["version"]=="1.8.0"
+    assert state["version"]=="1.9.0" and not state["ai"]["gemini_selected"]
+    assert "Gemini Decision 2" in client.get("/static/app.js").text
     assert client.get("/").status_code == 200
     assert client.get("/api/projects").json()[0]["local_only"]==0
     jobs=client.get("/api/jobs").json()
@@ -54,13 +55,17 @@ with client:
     assert Path(m.db.one("SELECT archive_path FROM files WHERE state='archived'")["archive_path"]).read_text().endswith("第一稿")
     assert Path(m.db.one("SELECT staged_path FROM jobs WHERE id=?",(jobs[1]["id"],))["staged_path"]).read_text().endswith("最终稿")
     assert m.db.one("PRAGMA integrity_check")=={"integrity_check":"ok"}
-    print("1.6.4 → 1.8.0 旧项目、待复核、全文索引、历史版本、撤销和数据库完整性通过")
+    print("OLD_VERSION → 1.9.0 旧项目、待复核、全文索引、历史版本、撤销和数据库完整性通过")
 '''
 
 
 def run(old, new):
-    if hashlib.sha256(old.read_bytes()).hexdigest() != "bbd3a7bf0f319e615ad22896a048f7cec9f7639c42f78017ca3cf464378ba407":
-        raise ValueError("请提供 1.6.4 原始发行包")
+    version = {
+        "bbd3a7bf0f319e615ad22896a048f7cec9f7639c42f78017ca3cf464378ba407": "1.6.4",
+        "d30df7c882fd922acf5a66024ecc603471fbff6b3674a93b5f6b0f670e7740af": "1.8.0",
+    }.get(hashlib.sha256(old.read_bytes()).hexdigest())
+    if not version:
+        raise ValueError("请提供已验证的 1.6.4 或 1.8.0 发行包")
     with tempfile.TemporaryDirectory(prefix="wenyuan-upgrade-") as tmp:
         root = Path(tmp).resolve()
         env = dict(os.environ, HOME=str(root), USERPROFILE=str(root), PYTHONPATH="",
@@ -69,7 +74,7 @@ def run(old, new):
             with zipfile.ZipFile(pkg) as z:
                 assert all(x.startswith("文渊/") and not set(Path(x).parts) & {"..","data",".venv",".dev","tests"} for x in z.namelist())
                 z.extractall(root/name)
-            subprocess.run([sys.executable, "-c", code], cwd=root/name/"文渊", env=env, check=True, timeout=40)
+            subprocess.run([sys.executable, "-c", code.replace("OLD_VERSION", version)], cwd=root/name/"文渊", env=env, check=True, timeout=40)
 
 
 if __name__ == "__main__":

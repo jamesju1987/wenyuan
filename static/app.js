@@ -102,6 +102,7 @@ function folderIcon(system = false) {
 const METHOD_TAG = (m) => {
   if (!m) return "";
   if (m.includes("人工")) return `<span class="tag">人工</span>`;
+  if (m.includes("Gemini")) return `<span class="tag teal">${esc(m)}</span>`;
   if (m.includes("Jev")) return `<span class="tag purple">${esc(m)}</span>`;
   if (m.includes("DeepSeek")) return `<span class="tag teal">${esc(m)}</span>`;
   if (m === "已撤销") return `<span class="tag">已撤销</span>`;
@@ -186,7 +187,9 @@ async function tick(first = false) {
   $("#watch-dot").className = "dot" + (w.running ? " on" : "");
   $("#watch-text").textContent = w.running ? `${w.mode}${st.sources ? ` · +${st.sources} 个来源` : ""}${st.queue ? ` · 处理中 ${st.queue}` : ""}` : "自动整理已暂停";
   $("#watch-path").textContent = w.path.replace(/^\/Users\/[^/]+/, "~");
-  $("#pill-jev").className = "ai-pill" + (st.ai.jev ? " on" : "");
+  $("#pill-jev").textContent = st.ai.gemini_selected ? "Gemini" : "Jev";
+  $("#pill-jev").className = "ai-pill" + (st.ai.jev || st.ai.gemini ? " on" : "");
+  $("#pill-jev").title = st.ai.gemini_selected && !st.ai.gemini ? "Gemini 暂停，检查密钥和仅本地处理设置" : "";
   $("#pill-ds").className = "ai-pill" + (st.ai.deepseek ? " on" : "");
   $("#pill-ocr").className = "ai-pill" + (st.ai.ocr ? " on" : "");
   $("#pill-ocr").title = `图片与扫描件文字识别：${st.ai.ocr ? "已开启" : (st.ocr?.ready ? "已关闭" : "未安装")}`;
@@ -1355,7 +1358,7 @@ async function renderSettings() {
       <div class="row click" onclick="go('projects')"><div class="grow"><div>查看已学会的规则</div><div class="desc">在「项目」页底部，可以停用或删除</div></div>${ic("chevron")}</div>
     </div>
 
-    <div class="group-title">${ic("photo")}图片与扫描件<span class="more desc" style="color:var(--secondary)">本地识别图中文字，不上传</span></div>
+    <div class="group-title">${ic("photo")}图片与扫描件<span class="more desc" style="color:var(--secondary)">在本机识别，在线分析可使用识别文字</span></div>
     <div class="group">
       <div class="row"><div class="grow"><div>识别图片和扫描件里的文字</div><div class="desc">授权书、验收单的照片或扫描 PDF 按内容命名归档；截图按图中的客户名找项目</div></div><label class="switch"><input type="checkbox" id="st-ocr" ${s.ocr_enabled ? "checked" : ""}><span></span></label></div>
       <div class="row"><div class="grow"><div>扫描版 PDF 识别页数</div><div class="desc">只识别前几页（封面和标题通常在第一页），每页约 1–3 秒</div></div><input class="field" id="st-ocr-pages" type="number" min="1" max="5" value="${s.ocr_pdf_pages}" style="width:70px"><span class="val">页</span></div>
@@ -1368,6 +1371,16 @@ async function renderSettings() {
       <div class="row arch-unpack ${s.archive_mode === "unpack" ? "" : "hidden"}"><div class="grow"><div>整包归档的文件数</div><div class="desc">超过这个数，或者像扫描结果、日志的包，不拆开，整体当一个文件归档（卡片上仍可手动解压）</div></div><input class="field" id="st-unpack-n" type="number" min="5" max="200" value="${s.unpack_max_files}" style="width:70px"><span class="val">个</span></div>
       <div class="row arch-unpack ${s.archive_mode === "unpack" ? "" : "hidden"}"><div class="grow"><div>保留原压缩包</div><div class="desc">解压后把原压缩包移到归档库的「_原始压缩包」，关闭则直接删除</div></div><label class="switch"><input type="checkbox" id="st-keep-arch" ${s.keep_archives ? "checked" : ""}><span></span></label></div>
       <div class="row"><div class="grow"><div>记住的解压密码</div><div class="desc">遇到加密包先自动试这些密码；在待复核卡片上输入密码时勾选「记住」即可添加</div></div><span class="val">${s.archive_passwords_count} 个</span><button class="btn" id="st-pw-clear" ${s.archive_passwords_count ? "" : "disabled"}>清空</button></div>
+    </div>
+
+    <div class="group-title">${ic("sparkles")}Gemini Decision 2<span class="more desc">Google · 归档判断</span></div>
+    <div class="group">
+      <div class="row"><div class="grow"><div>启用 Gemini Decision 2</div><div class="desc">本地拿不准时调用。启用后由 Gemini 负责在线分类，已开启的 DeepSeek 仍会生成标题、日期和摘要。</div></div><label class="switch"><input type="checkbox" id="st-gemini-on" aria-label="启用 Gemini Decision 2" data-setting="gemini_enabled" ${s.gemini_enabled ? "checked" : ""}><span></span></label></div>
+      <div class="row"><label for="st-gemini-key" class="lbl">API Key</label><input id="st-gemini-key" class="field grow mono" type="password" autocomplete="new-password" spellcheck="false"><button class="btn" id="gemini-save">本次使用</button><button class="btn" id="gemini-clear">清除</button></div>
+      <div class="row"><div class="grow desc">本次输入只保留至退出，也可设置环境变量 GEMINI_API_KEY。<a href="https://aistudio.google.com/apikey" rel="noopener noreferrer" target="_blank">获取 Google AI Studio 密钥</a></div></div>
+      <div class="row"><div class="grow"><div>允许一致结果自动归档</div><div class="desc">默认人工复核。开启后，模型与本地判断一致、分数达标且无风险提示时才自动归档。</div></div><label class="switch"><input id="st-gemini-agree" aria-label="允许一致结果自动归档" type="checkbox" data-setting="gemini_consensus" ${s.gemini_consensus?"checked":""}><span></span></label></div>
+      <div class="row"><div class="grow desc">发送文件名、正文或 OCR 节选（沿用下方正文长度，最多 4000 字）及类型选项。未锁定归属时最多附 16 个候选项目。原文件留在本机。仅本地项目、编号冲突和本地已识别的高敏类型跳过在线分析。</div></div>
+      <div class="row"><span class="desc grow" id="st-gemini-res" role="status"></span><button class="btn" id="gemini-test">测试连接</button></div>
     </div>
 
     <div class="group-title">${ic("sparkles")}Jev · 快速判断<span class="more desc" style="color:var(--secondary)">TypeSafe AI 决策模型：判断项目、类型、状态</span></div>
@@ -1386,7 +1399,7 @@ async function renderSettings() {
       <div class="row"><span class="lbl">API Key</span><input class="field grow mono" id="st-ds-key" type="password" value="${esc(s.deepseek_api_key)}" placeholder="在 platform.deepseek.com 创建"></div>
       <div class="row"><span class="lbl">模型</span><select class="field" id="st-ds-model" style="width:220px">${["deepseek-v4-flash", "deepseek-v4-pro"].map((m) => `<option ${s.deepseek_model === m ? "selected" : ""}>${m}</option>`).join("")}${["deepseek-v4-flash", "deepseek-v4-pro"].includes(s.deepseek_model) ? "" : `<option selected>${esc(s.deepseek_model)}</option>`}</select><span class="desc">flash 快且便宜；判断拿不准的文件多时可换 pro</span></div>
       <div class="row"><span class="lbl">接口地址</span><input class="field grow mono" id="st-ds-base" value="${esc(s.deepseek_base_url)}"></div>
-      <div class="row"><span class="lbl">发送正文长度</span><input class="field" id="st-chars" type="number" min="200" max="6000" step="100" value="${s.text_chars_for_ai}" style="width:90px"><span class="desc">字（只发文件名与正文开头，不上传原文件）</span></div>
+      <div class="row"><span class="lbl">发送正文长度</span><input class="field" id="st-chars" type="number" min="200" max="6000" step="100" value="${s.text_chars_for_ai}" style="width:90px"><span class="desc">字（在线分析的正文节选长度，不上传原文件）</span></div>
       <div class="row"><span class="desc grow" id="st-ds-res">没有配置时，标题取自文件名或文档封面</span><button class="btn" data-test="deepseek">测试连接</button></div>
     </div>
 
@@ -1412,10 +1425,42 @@ async function renderSettings() {
   </div>`;
 
   syncIndex();
+  const gemKey=$("#st-gemini-key"), gemResult=$("#st-gemini-res"), gemTest=$("#gemini-test");
+  const gemSave=$("#gemini-save"), gemClear=$("#gemini-clear");
+  const gemDisplay = data=>{
+    gemKey.placeholder=data.gemini_session ? "本次已设置，输入可替换" : data.gemini_configured ? "使用环境变量" : "粘贴 Google AI Studio 密钥";
+    gemClear.disabled=!data.gemini_session;
+    gemTest.disabled=data.local_only;
+    gemResult.textContent=data.local_only ? "仅本地处理已开启，无法联网测试" :
+      !data.gemini_configured ? "尚未设置密钥。测试只发送虚构会议纪要。" :
+      (data.gemini_enabled ? "已启用" : "未启用") + " · 测试只发送虚构会议纪要";
+    $("#st-jev-res").textContent=data.gemini_enabled ? "Gemini 已接管分类，Jev 暂停" : "本地判断把握不足时调用";
+    $("#st-gemini-agree").disabled=!data.gemini_enabled;
+  };
+  gemDisplay(s);
+  const setGemKey = async value=>{
+    gemSave.disabled=true;
+    try {
+      const data=await api("/api/settings",{json:{gemini_api_key:value}});
+      gemKey.value="";gemDisplay(data);tick();
+      return true;
+    } catch(e){fail(e);return false;} finally {gemSave.disabled=false;}
+  };
+  gemClear.onclick=()=>setGemKey("");
+  gemSave.onclick=()=>gemKey.value.trim() ? setGemKey(gemKey.value.trim()) : gemKey.focus();
+  gemKey.onkeydown=e=>{if(e.key==="Enter") gemSave.click();};
+  gemTest.onclick=async()=>{
+    if(gemKey.value.trim() && !await setGemKey(gemKey.value.trim()))return;
+    gemTest.disabled=true;gemResult.textContent="正在用虚构样例测试…";
+    try {
+      const r=await api("/api/settings/test/gemini",{method:"POST"});
+      gemResult.textContent=`已连接 · ${r.ms} 毫秒 · ${r.sample_ok?"示例命中会议纪要":"示例未命中"}（${Math.round(100*r.sample_p)}%）`;
+    } catch(e){gemResult.textContent=e.message;} finally {gemTest.disabled=$("#private-all").checked;}
+  };
   $$("[data-setting]").forEach(input=>input.onchange=async ()=>{
     if(input.id==="session-only" && input.checked && !window.confirm("从当前设置中移除已保存的密钥和密码？退出后须重新输入。")) {input.checked=false;return;}
     try {
-      await api("/api/settings",{json:{[input.dataset.setting]:input.checked}});
+      gemDisplay(await api("/api/settings",{json:{[input.dataset.setting]:input.checked}}));
       syncIndex();tick();
     } catch(e) {input.checked=!input.checked;fail(e);}
   });
@@ -1714,6 +1759,7 @@ async function qualitySheet() {
   const bd=sheet(`<h2>识别评估</h2><p class="intro">以人工确认结果为参照，缺少建议计为未命中。已排除上传时指定项目的 ${q.preset} 份和未经复核的自动归档。</p>
     <div class="body"><div class="quality-head"><div><b>${q.total.n}</b>人工核对</div><div><b>${pct(q.total.both,q.total.n)}</b>项目与类型均命中</div>
     <div><b>${q.total.missing}</b>建议不完整</div><div><b>${pct(q.operations.undone,q.operations.n)}</b>全部归档撤销率</div></div>
+    ${q.gemini?.kind_n ? `<p class="note"><b>Gemini Decision 2 独立建议</b>　项目命中 ${pct(q.gemini.project,q.gemini.project_n)}（${q.gemini.project_n} 份） · 类型命中 ${pct(q.gemini.kind,q.gemini.kind_n)}（${q.gemini.kind_n} 份）。按人工确认逐项比较，只统计实际提问的字段，模型弃答计为未命中。</p>` : ""}
     ${q.total.n ? ["来源","判断方式","确认类型"].map((label,i)=>`<table class="table"><thead><tr><th>${label}</th><th>样本</th><th>项目命中</th><th>类型命中</th><th>均命中</th></tr></thead><tbody>${group([q.sources,q.methods,q.kinds][i])}</tbody></table>`).join("") :
     '<p class="note">还没有人工确认的样本。完成复核后，这里会按来源、判断方式和确认类型显示命中率。</p>'}
     <p class="note">撤销率按撤销过的归档操作数除以总归档操作数计算。撤销原因可能包括改名、重做或归属错误。</p></div>`,()=>true,"完成");
@@ -1724,7 +1770,7 @@ function privacyHtml(s) {
   const option = (id,key,title,detail)=>`<div class="row"><div class="grow"><div>${title}</div><div class="desc">${detail}</div></div>
     <label class="switch"><input type="checkbox" id="${id}" data-setting="${key}" ${s[key] ? "checked":""}><span></span></label></div>`;
   return `<div class="group-title">${ic("person")}隐私与本地检索</div><div class="group">
-    ${option("private-all","local_only","仅本地处理","暂停 Jev 和 DeepSeek，包括标题、摘要与连接测试。已发出的请求无法撤回。")}
+    ${option("private-all","local_only","仅本地处理","暂停 Gemini、Jev 和 DeepSeek，包括标题、摘要与连接测试。已发出的请求无法撤回。")}
     ${option("session-only","session_secrets","仅在本次运行中记住密钥和解压密码","开启后从当前设置文件移除已保存的凭据，退出后需要重新输入。旧版备份不变。")}
     <div class="row"><div class="grow">在线分析范围<div class="desc">启用在线模型后可能发送文件名、目录、客户与候选项目信息、正文开头和 OCR 文字。新调用只记录服务、耗时与结果状态。</div></div><button class="btn" id="clear-ai">清空调用记录</button></div>
     ${option("text-index","fulltext_enabled","本地全文检索","在本机数据库保存可提取的正文，每份最多 25 万字。关闭后清空正文索引，原文件与摘要保留。")}

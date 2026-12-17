@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .archives import suffix_of as delivery_suffix
-from . import catalog, delivery, storage, __version__, ai, config, doctypes, naming, ocr, tidy, winsys
+from . import catalog, gemini, delivery, storage, __version__, ai, config, doctypes, naming, ocr, tidy, winsys
 from . import sources as SRC
 from . import projects as P
 from . import standards as S
@@ -148,7 +148,9 @@ def state():
         "watcher": watcher.status(),
         "sources": len(source_watcher.sources) if source_watcher.running else 0,
         "queue": pipeline.queue_size(),
-        "ai": {"jev": bool(not config.get("local_only") and config.get("jev_enabled") and config.get("jev_api_key")),
+        "ai": {"gemini_selected": bool(config.get("gemini_enabled")),
+               "gemini": bool(not config.get("local_only") and config.get("gemini_enabled") and gemini.key()),
+               "jev": bool(not config.get("gemini_enabled") and not config.get("local_only") and config.get("jev_enabled") and config.get("jev_api_key")),
                "deepseek": bool(not config.get("local_only") and config.get("deepseek_enabled") and config.get("deepseek_api_key")),
                "ocr": bool(config.get("ocr_enabled") and ocr.ready())},
         "ocr": ocr.status(),
@@ -174,6 +176,8 @@ def state():
 @app.get("/api/settings")
 def get_settings():
     s = config.all_settings()
+    s["gemini_session"] = bool(s.pop("gemini_api_key", ""))
+    s["gemini_configured"] = bool(gemini.key())
     for k in KEY_FIELDS:
         s[k] = mask(s.get(k, ""))
     s["archive_passwords_count"] = len(s.pop("archive_passwords", None) or [])
@@ -190,6 +194,9 @@ class SettingsIn(BaseModel):
     watch_enabled: Optional[bool] = None
     auto_threshold: Optional[float] = None
     review_threshold: Optional[float] = None
+    gemini_enabled: Optional[bool] = None
+    gemini_consensus: Optional[bool] = None
+    gemini_api_key: Optional[str] = None
     jev_enabled: Optional[bool] = None
     jev_api_key: Optional[str] = None
     jev_model: Optional[str] = None
@@ -219,6 +226,11 @@ class SettingsIn(BaseModel):
 @app.post("/api/settings")
 def save_settings(body: SettingsIn):
     changes = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "gemini_api_key" in changes:
+        value = changes["gemini_api_key"].strip()
+        if value and (not value.isascii() or not value.isprintable() or " " in value):
+            raise ValueError("请检查 Google API Key 格式")
+        changes["gemini_api_key"] = value
     for k in KEY_FIELDS:
         if k in changes and "••" in str(changes[k]):
             changes.pop(k)
@@ -292,6 +304,8 @@ def pick_folder():
 def test_provider(provider: str):
     if config.get("local_only") and provider != "ocr":
         raise ValueError("仅本地处理已开启，联网测试已暂停")
+    if provider == "gemini":
+        return gemini.test_connection()
     if provider == "jev":
         return ai.test_jev()
     if provider == "deepseek":
@@ -1060,9 +1074,17 @@ def quality():
     def blank():
         return dict(n=0, project=0, kind=0, both=0, missing=0)
     total, sources, methods, kinds = blank(), {}, {}, {}
+    model = dict(project_n=0, project=0, kind_n=0, kind=0)
     preset = 0
     for row in samples:
         sug = loads(row["suggestion"], {}) or {}
+        pred = sug.get("gemini")
+        if pred:
+            model["kind_n"] += 1
+            model["kind"] += int(pred.get("doc_type") == row["doc_type"])
+            if pred.get("asked_project"):
+                model["project_n"] += 1
+                model["project"] += int(pred.get("project_id") == row["project_id"])
         if sug.get("project_by") == "上传时指定":
             preset += 1
             continue
@@ -1077,7 +1099,7 @@ def quality():
             group["both"] += int(a and b)
             group["missing"] += int(not sug.get("project_id") or not sug.get("doc_type"))
     ops = db.one("SELECT COUNT(*) AS n, COALESCE(SUM(undone),0) AS undone FROM operations WHERE kind='archive'")
-    return dict(total=total, preset=preset, sources=sources, methods=methods, kinds=kinds, operations=ops)
+    return dict(total=total, gemini=model, preset=preset, sources=sources, methods=methods, kinds=kinds, operations=ops)
 
 
 def fuzzy_score(term: str, text: Optional[str], fuzzy: bool = True) -> float:

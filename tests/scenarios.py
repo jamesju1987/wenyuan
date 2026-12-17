@@ -557,6 +557,142 @@ class Release(Base):
         self.assertFalse(any(x["id"]==b["file_id"] for x in history.docs))
 
 
+class Gemini(Base):
+    def setUp(self):
+        from unittest.mock import patch
+        import os
+        env = patch.dict(os.environ, {"GEMINI_API_KEY":""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.post("settings",gemini_enabled=True,gemini_api_key="local-test-placeholder",local_only=False)
+        self.addCleanup(self.post, "settings",gemini_enabled=False,gemini_api_key="",gemini_consensus=False,
+                        local_only=False,jev_enabled=False,jev_api_key="",deepseek_enabled=False,deepseek_api_key="")
+        self.chosen = {"doc_type":"PM-MOM", "status":"正式", "kind":"minutes"}
+        self.sensitive = .05
+        self.score = .98
+        self.calls = []
+        mock = patch.object(m.gemini.httpx, "post", side_effect=self.reply)
+        self.http = mock.start()
+        self.addCleanup(mock.stop)
+
+    def reply(self, url, **kwargs):
+        self.calls.append((url,kwargs))
+        answers = {}
+        for field,q in kwargs["json"]["questions"].items():
+            if q["type"] == "noul":
+                answers[field] = dict(type="noul",noul=self.sensitive)
+                continue
+            choice = self.chosen.get(field,"unknown")
+            keys = q["criteria"]
+            probs = {k:(self.score if k==choice else (1-self.score)/(len(keys)-1)) for k in keys}
+            answers[field] = dict(type="choice",choice=choice,probabilities=probs,confidence=self.score)
+        return m.gemini.httpx.Response(200,json={"answers":answers})
+
+    def test_configuration(self):
+        s=self.api("settings")
+        self.assertTrue(s["gemini_session"])
+        self.assertNotIn("gemini_api_key",s)
+        self.assertNotIn("local-test-placeholder",config.SETTINGS_FILE.read_text())
+        self.assertTrue(self.api("state")["ai"]["gemini"])
+        self.assertTrue(self.post("settings/test/gemini")["sample_ok"])
+        endpoint, req = self.calls[-1]
+        self.assertEqual(endpoint, "https://generativelanguage.googleapis.com/v1beta/decisions")
+        self.assertEqual(req["headers"]["x-goog-api-key"],"local-test-placeholder")
+        self.assertEqual(req["json"]["model"],"gemini-decision-2")
+        self.assertNotIn("local-test-placeholder",repr(req["json"]))
+        self.assertEqual(list(req["json"]["questions"]),["kind"])
+        self.post("settings",gemini_api_key="")
+        self.assertFalse(self.api("state")["ai"]["gemini"])
+        self.assertEqual(self.client.post("/api/settings/test/gemini").status_code,502)
+        self.assertEqual(len(self.calls),1)
+
+    def test_review_and_raw_metrics(self):
+        p = self.post("projects",project_no="PRJ-2026-901",customer_short="松杉",name="流云天台")
+        self.chosen["project"]="p"+str(p["id"])
+        before=self.api("quality")["gemini"]
+        j = self.upload("流云天台手写内容.txt", b"anonymous-review", "pending_review")
+        sug = j["suggestion"]
+        self.assertEqual((sug["project_id"],sug["doc_type"],sug["method"]),(p["id"],"PM-MOM","Gemini Decision 2"))
+        self.assertTrue(sug["review_required"])
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(set(self.calls[0][1]["json"]["questions"]),{"project","doc_type","status","sensitive"})
+        self.post(f"jobs/{j['id']}/confirm",project_id=p["id"],doc_type="PM-WR")
+        after=self.api("quality")["gemini"]
+        self.assertEqual([after[k]-before[k] for k in ("project_n","project","kind_n","kind")],[1,1,1,0])
+        log=m.db.one("SELECT * FROM ai_calls WHERE job_id=?",(j["id"],))
+        self.assertEqual((log["provider"],log["request"],log["response"]),("gemini","{}","{}"))
+
+    def test_lock_and_sensitive(self):
+        p = self.project("PRJ-2026-902")
+        self.sensitive=.90
+        self.post("settings",gemini_consensus=True)
+        j=self.upload("内容待定_草稿.txt", b"g-locked", "pending_review",project_id=p["id"])
+        self.assertNotIn("project",self.calls[-1][1]["json"]["questions"])
+        self.assertEqual((j["suggestion"]["status"],j["suggestion"]["sensitivity"]),("草稿","高"))
+        self.assertEqual(j["suggestion"]["project_id"],p["id"])
+        self.upload("PRJ-2026-902_会议纪要.txt",b"g-local", "archived")
+        self.upload("人员清单.txt",b"g-high-risk","unmatched")
+        self.assertEqual(len(self.calls),1)
+
+    def test_privacy(self):
+        p = self.project("PRJ-2026-903")
+        private = self.post("projects",project_no="PRJ-2026-904", customer_short="星野机密",local_only=True)
+        try:
+            self.upload("机密文件.txt",b"private-g","pending_review",project_id=private["id"])
+            self.upload("无项目材料.txt",b"unknown-g","unmatched")
+            self.upload("PRJ-2026-904_会议纪要.txt",b"conflict-g","pending_review",project_id=p["id"])
+            self.post("settings",local_only=True)
+            self.upload("未命名文稿.txt",b"global-g","pending_review",project_id=p["id"])
+            self.assertEqual(self.client.post("/api/settings/test/gemini").status_code,400)
+            self.http.assert_not_called()
+        finally:
+            self.api(f"projects/{private['id']}", "PUT",json=dict(project_no=private["project_no"],
+                     customer_id=private["customer_id"], local_only=False))
+
+    def test_agreement(self):
+        p=self.project("PRJ-2026-905")
+        self.post("settings",gemini_consensus=True)
+        a=self.upload("内容甲.txt","会议纪要\n甲项".encode(),"archived", project_id=p["id"])
+        self.assertFalse(a["suggestion"]["review_required"])
+        self.chosen["doc_type"]="PM-WR"
+        b=self.upload("内容乙.txt","会议纪要\n乙项".encode(),"pending_review", project_id=p["id"])
+        self.assertEqual(b["suggestion"]["doc_type"],"PM-MOM")
+        self.assertTrue(b["suggestion"]["review_required"])
+        self.score=.55
+        c=self.upload("内容丙.txt",b"low-probability","pending_review",project_id=p["id"])
+        self.assertIsNone(c["suggestion"]["gemini"]["doc_type"])
+
+    def test_no_reroute(self):
+        from unittest.mock import patch
+        p=self.project("PRJ-2026-906")
+        self.post("settings",jev_enabled=True,jev_api_key="fake",deepseek_enabled=True,deepseek_api_key="fake")
+        self.http.side_effect=None
+        self.http.return_value=m.gemini.httpx.Response(429,text="echo-local-test-placeholder")
+        with patch.object(m.ai,"jev_classify") as jev, patch.object(m.ai,"deepseek_analyze",return_value=({}, {}, {}, 2)) as ds:
+            j=self.upload("限流样本.txt",b"limit-g","pending_review",project_id=p["id"])
+            jev.assert_not_called()
+            self.assertEqual(len(ds.call_args.args),4)
+            self.assertIn("429",str(j["suggestion"]["errors"]))
+            self.assertNotIn("local-test-placeholder",str(j))
+        self.http.return_value=m.gemini.httpx.Response(200,json={"answers":{"kind":{"type":"choice","choice":"invented","probabilities":{"invented":1}}}})
+        self.assertEqual(self.client.post("/api/settings/test/gemini").status_code,502)
+
+    def test_shortlist_and_omissions(self):
+        rows=[dict(id=i,project_no=str(i),customer_short="匿名客户",name="春藤工程"+str(i),short_name="春藤"+str(i),
+                   local_only=(i==3)) for i in range(60)]
+        m.gemini.classify("模拟文件.txt","匿名客户"+"文"*8000,rows,59)
+        data=self.calls[-1][1]["json"]
+        choices=data["questions"]["project"]["criteria"]
+        self.assertEqual(len(choices),17)
+        self.assertIn("p59",choices)
+        self.assertNotIn("p3",choices)
+        self.assertLess(len(data["input"]),4100)
+        self.assertNotIn("uri",data)
+        m.gemini.classify("无关文件.txt","内容缺失",rows)
+        self.assertNotIn("project",self.calls[-1][1]["json"]["questions"])
+        self.assertFalse(self.api("state")["ai"]["jev"])
+
+
 class Benchmark(Base):
     def test_catalog(self):
         import statistics
@@ -586,4 +722,4 @@ class Benchmark(Base):
                 print("process peak MiB",round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1048576,1))
 
 
-unittest.main(defaultTest=["Flow","Risks","Release"])
+unittest.main(defaultTest=["Flow","Risks","Release","Gemini"])
