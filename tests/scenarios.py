@@ -693,6 +693,59 @@ class Gemini(Base):
         self.assertFalse(self.api("state")["ai"]["jev"])
 
 
+class CRM(Base):
+    def test_only_new_projects(self):
+        p = self.project("PRJ-CRM-991")
+        sample = [
+            {"project_code":"prj-crm-991","name":"改名请求","customer":"另一客户"},
+            {"project_code":"PRJ-CRM-992","name":"资料项目","customer":p["customer_full"],
+             "category":"安全咨询","stage":"结项"},
+            {"project_code":"PRJ-CRM-992","name":"重复行","customer":"另一客户"},
+            {"project_code":"../错误","name":"路径符号","customer":"虚构客户"},
+            {"project_code":"PRJ-CRM-993","name":"缺少客户"},
+        ]
+        result = m.crm.import_missing(m.db, sample)
+        self.assertEqual([result[k] for k in ("received","created","skipped","failed")],[5,1,2,2])
+        latest = self.api("projects")
+        old = next(row for row in latest if row["id"] == p["id"])
+        created = next(row for row in latest if row["project_no"] == "PRJ-CRM-992")
+        self.assertEqual(old["name"], p["name"])
+        self.assertEqual(old["dir_name"], p["dir_name"])
+        self.assertEqual((created["customer_id"],created["biz_line"],created["status"]),
+                         (p["customer_id"],"安全咨询","已结项"))
+        self.assertEqual(m.crm.import_missing(m.db, sample)["created"],0)
+
+    def test_sync_and_login_recovery(self):
+        from unittest.mock import patch
+        url = "crm/sync"
+        self.api(url,"PUT",json={"auto":True})
+        self.addCleanup(self.api,url,"PUT",json={"auto":False})
+        self.assertTrue(self.api(url)["auto"])
+        with patch.object(m.crm,"fetch_projects",side_effect=m.crm.LoginRequired("请扫码")):
+            self.post(url)
+            deadline = time.monotonic() + 5
+            while self.api(url)["busy"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            self.assertEqual(self.api(url)["phase"],"login_required")
+        with patch.object(m.crm,"fetch_projects",return_value=[
+            {"project_code":"PRJ-CRM-994","name":"测试同步","customer":"虚构客户"}
+        ]) as fetch:
+            self.post(url)
+            deadline = time.monotonic() + 5
+            while self.api(url)["busy"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            state = self.api(url)
+            self.assertEqual(state["phase"], "preview")
+            self.assertEqual(state["result"]["new"],1)
+            self.assertFalse(any(r["project_no"]=="PRJ-CRM-994" for r in self.api("projects")))
+            self.assertEqual(self.client.post("/api/"+url+"/apply",json={"token":"invalid"}).status_code,400)
+            self.assertEqual(self.post(url+"/apply",token=state["token"])["result"]["created"],1)
+            self.assertGreater(self.api(url)["last"],0)
+            fetch.assert_called_once()
+
+
 class Benchmark(Base):
     def test_catalog(self):
         import statistics
@@ -722,4 +775,4 @@ class Benchmark(Base):
                 print("process peak MiB",round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1048576,1))
 
 
-unittest.main(defaultTest=["Flow","Risks","Release","Gemini"])
+unittest.main(defaultTest=["Flow","Risks","Release","Gemini","CRM"])

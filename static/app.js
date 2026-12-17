@@ -1105,10 +1105,11 @@ async function drawInspector(e) {
 /* ---------------------------------------------------------------- 项目 */
 async function renderProjects() {
   toolbar("项目", "客户与项目来自 CRM，决定归档目录结构",
-    `<button class="btn" id="tb-tidy" title="合并同一客户的多个文件夹">${ic("merge")}整理重复客户</button><button class="btn" id="tb-import">${ic("import")}导入 Excel/CSV…</button><button class="btn" id="tb-tpl">下载模板</button><button class="btn primary" id="tb-new">${ic("plus")}新建项目</button>`);
+    `<button class="btn" id="tb-crm">${ic("refresh")}同步项目</button><button class="btn" id="tb-tidy" title="合并同一客户的多个文件夹">${ic("merge")}整理重复客户</button><button class="btn" id="tb-import">${ic("import")}导入 Excel/CSV…</button><button class="btn" id="tb-tpl">下载模板</button><button class="btn primary" id="tb-new">${ic("plus")}新建项目</button>`);
   $("#tb-tidy").onclick = tidySheet;
   $("#tb-new").onclick = () => projectSheet(null);
   $("#tb-tpl").onclick = () => { location.href = "/api/projects/template.csv"; };
+  $("#tb-crm").onclick = () => crmSheet().catch(fail);
   $("#tb-import").onclick = () => {
     const inp = document.createElement("input");
     inp.type = "file"; inp.accept = ".csv,.xlsx,.xlsm";
@@ -1192,6 +1193,89 @@ async function renderProjects() {
   });
 }
 
+async function crmSheet() {
+  let state = await api("/api/crm/sync");
+  let watch = false;
+  const root = sheet(`<h2>同步项目</h2>
+    <p class="intro">从公司 SmartWork 读取可见项目。已存在的项目编号会跳过。</p>
+    <div class="body">
+      <div class="row" style="padding:0"><label for="crm-scope">同步范围</label>
+        <select id="crm-scope" class="field"><option value="mine">我的项目</option><option value="all">全部可见项目</option></select>
+      </div>
+      <label class="check-line"><input type="checkbox" id="crm-auto" ${state.auto ? "checked" : ""}>文渊运行时，每天自动同步一次</label>
+      <p class="note" id="crm-status" role="status"></p>
+      <div id="crm-errors"></div>
+    </div>`, async () => {
+      const scope = $("#crm-scope",root).value;
+      if (state.phase === "preview" && state.preview_scope === scope) {
+        state = await api("/api/crm/sync/apply", {json:{token:state.token}});
+        show();
+        await refreshMeta();
+        if (S.route === "projects") renderProjects();
+        return false;
+      }
+      state = await api("/api/crm/sync", {json:{scope}});
+      show();
+      poll();
+      return false;
+    }, "读取项目");
+
+  function show() {
+    const result = state.result;
+    let status = state.message || "首次同步会打开浏览器，请使用钉钉扫码。";
+    if (state.last && state.phase === "idle") {
+      status = "上次同步 " + new Date(state.last * 1000).toLocaleString();
+    }
+    if (result) {
+      const pending = state.phase === "preview";
+      status = `读取 ${result.received} 个项目 · ${pending ? "可新增 " + result.new : "新增 " + result.created} · 跳过 ${result.skipped} · ${pending ? "待核对 " : "失败 "}${result.failed}`;
+      if (pending && $("#crm-scope",root).value !== state.preview_scope) {
+        status = "同步范围已更改，请重新读取项目。";
+      }
+    }
+    $("#crm-status",root).textContent = status;
+    $("#crm-errors",root).innerHTML = result?.errors.map(message => `<p class="note">${esc(message)}</p>`).join("") || "";
+    const select = $("#crm-scope",root);
+    select.disabled = state.busy;
+    const ready = state.phase === "preview" && select.value === state.preview_scope;
+    $("[data-ok]",root).textContent = state.busy ? "同步中…" : ready ? "确认同步" : "读取项目";
+    const button = $("[data-ok]",root);
+    button.toggleAttribute("aria-busy", state.busy);
+    button.disabled = state.busy;
+    $("[data-x]",root).textContent = "关闭";
+  }
+
+  async function poll() {
+    if (watch) return;
+    watch = true;
+    try {
+      while (state.busy && root.isConnected) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        if (!root.isConnected) return;
+        state = await api("/api/crm/sync");
+        show();
+      }
+      if (root.isConnected && state.phase === "done") {
+        await refreshMeta();
+        if (S.route === "projects") renderProjects();
+      }
+    } catch (error) { fail(error); }
+    finally { watch = false; }
+  }
+
+  $("#crm-scope",root).value = state.preview_scope || state.scope || "mine";
+  $("#crm-scope",root).onchange = show;
+  $("#crm-auto",root).onchange = async event => {
+    const checkbox = event.target;
+    try {
+      state = await api("/api/crm/sync", {method:"PUT", json:{auto:checkbox.checked}});
+      show();
+    } catch (error) { checkbox.checked = !checkbox.checked; fail(error); }
+  };
+  show();
+  if (state.busy) poll();
+}
+
 function sheet(html, onOk, okText = "存储") {
   const bd = document.createElement("div");
   bd.className = "sheet-backdrop";
@@ -1204,7 +1288,7 @@ function sheet(html, onOk, okText = "存储") {
   $("[data-ok]", bd).onclick = async () => {
     const btn = $("[data-ok]", bd);
     btn.disabled = true;
-    try { if ((await onOk(bd)) !== false) close(); } catch (e) { fail(e); } finally { btn.disabled = false; }
+    try { if ((await onOk(bd)) !== false) close(); } catch (e) { fail(e); } finally { if (!btn.hasAttribute("aria-busy")) btn.disabled = false; }
   };
   setTimeout(() => ($("input, select", bd) || $("[data-ok]", bd))?.focus(), 30);
   return bd;

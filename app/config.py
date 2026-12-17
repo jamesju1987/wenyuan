@@ -34,6 +34,9 @@ DEFAULTS: Dict[str, Any] = {
     "watch_enabled": True,
     "auto_threshold": 0.90,          # ≥ 该值自动归档
     "review_threshold": 0.60,        # < 该值进入 _未匹配
+    "crm_auto": False,
+    "crm_scope": "mine",
+    "crm_last_sync": 0,
     "gemini_enabled": False,
     "gemini_consensus": False,
     "gemini_api_key": "",  # 仅在当前进程使用

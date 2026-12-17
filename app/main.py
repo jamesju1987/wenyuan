@@ -16,7 +16,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Literal, Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .archives import suffix_of as delivery_suffix
-from . import catalog, gemini, delivery, storage, __version__, ai, config, doctypes, naming, ocr, tidy, winsys
+from . import catalog, crm, gemini, delivery, storage, __version__, ai, config, doctypes, naming, ocr, tidy, winsys
 from . import sources as SRC
 from . import projects as P
 from . import standards as S
@@ -41,6 +41,7 @@ pipeline = Pipeline(db)
 index = catalog.Catalog(db)
 watcher = InboxWatcher(pipeline)
 source_watcher = SRC.SourceWatcher(pipeline, db)
+crm_sync = crm.Sync(db)
 KEY_FIELDS = ("jev_api_key", "deepseek_api_key")
 QUIT_HOOK = None   # 托盘模式下由 tray.py 设置：优雅退出
 
@@ -61,7 +62,9 @@ async def lifespan(_app: FastAPI):
         print("恢复临时文件失败：", e)
     threading.Thread(target=pipeline.fix_readonly_archive, name="fix-readonly", daemon=True).start()
     index.start()
+    crm_sync.schedule()
     yield
+    crm_sync.stop_event.set()
     index.stop()
     watcher.stop()
     source_watcher.stop()
@@ -473,6 +476,41 @@ async def project_import(file: UploadFile = File(...)):
         a = tidy.adopt_project_folders(db)     # 同一项目编号的旧文件夹（换过数据库留下的）并到正式目录
         return {"created": created, "updated": updated, "errors": errors[:20],
                 "adopted": a["folders"], "registered": a["registered"]}
+
+
+class CrmIn(BaseModel):
+    auto: bool = False
+
+
+class CrmScope(BaseModel):
+    scope: Literal["mine", "all"] = "mine"
+
+
+class CrmApply(BaseModel):
+    token: str
+
+
+@app.get("/api/crm/sync")
+def crm_state():
+    return crm_sync.info()
+
+
+@app.post("/api/crm/sync")
+def sync_crm(body: CrmScope):
+    crm_sync.launch(interactive=True, scope=body.scope)
+    return crm_sync.info()
+
+
+@app.post("/api/crm/sync/apply")
+def crm_apply(body: CrmApply):
+    crm_sync.apply(body.token)
+    return crm_sync.info()
+
+
+@app.put("/api/crm/sync")
+def crm_preferences(body: CrmIn):
+    config.update({"crm_auto": body.auto})
+    return crm_sync.info()
 
 
 # ---------------------------------------------------------------- 整理重复客户

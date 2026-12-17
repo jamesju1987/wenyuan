@@ -17,7 +17,7 @@ def build(output):
     tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=BASE).decode("utf8").split("\0")
     paths = sorted(f for f in tracked if f in INCLUDE or
                    re.fullmatch(r"app/\w+\.py|static/[\w.-]+\.(?:css|js|svg|html|ico|png)", f))
-    required = INCLUDE | {"app/gemini.py", "app/catalog.py", "app/storage.py", "app/delivery.py", "app/main.py",
+    required = INCLUDE | {"app/crm.py", "app/gemini.py", "app/catalog.py", "app/storage.py", "app/delivery.py", "app/main.py",
                           "app/__init__.py","static/app.js","static/index.html","static/style.css"}
     if required.difference(paths):
         raise ValueError(f"缺少发行文件 {required.difference(paths)}")
