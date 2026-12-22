@@ -728,9 +728,10 @@ class CRM(Base):
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(.01)
             self.assertEqual(self.api(url)["phase"],"login_required")
-        with patch.object(m.crm,"fetch_projects",return_value=[
-            {"project_code":"PRJ-CRM-994","name":"测试同步","customer":"虚构客户"}
-        ]) as fetch:
+        with patch.object(m.crm,"fetch_projects",return_value={
+            "items": [{"project_code":"PRJ-CRM-994","name":"测试同步","customer":"虚构客户"}],
+            "all_codes": ["PRJ-CRM-994"], "account": "示例"
+        }) as fetch:
             self.post(url)
             deadline = time.monotonic() + 5
             while self.api(url)["busy"]:
@@ -744,6 +745,89 @@ class CRM(Base):
             self.assertEqual(self.post(url+"/apply",token=state["token"])["result"]["created"],1)
             self.assertGreater(self.api(url)["last"],0)
             fetch.assert_called_once()
+
+
+    def test_cleanup_mine_with_backup(self):
+        from unittest.mock import patch
+        import sqlite3
+        mine = self.project("PRJ-CRM-995")
+        empty = self.project("PRJ-CRM-996")
+        archived = self.project("PRJ-CRM-997")
+        manual = self.project("PRJ-CRM-998")
+        row = self.upload("PRJ-CRM-997_会议纪要.txt", b"unique-crm-cleanup-test", "archived")
+        old_path = Path(row["staged_path"])
+        self.assertTrue(old_path.is_file())
+        path = lambda p: config.root()/p["customer_dir"]/p["dir_name"]
+        saved = [dict(project_code=mine["project_no"],name=mine["name"],customer=mine["customer_full"])]
+        sample = {"items": saved, "all_codes": [mine["project_no"],empty["project_no"],archived["project_no"]], "account":"样例"}
+
+        def preview():
+            with patch.object(m.crm,"fetch_projects",return_value=sample):
+                self.post("crm/sync")
+                deadline = time.monotonic()+5
+                while self.api("crm/sync")["busy"]:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+            state = self.api("crm/sync")
+            self.assertEqual(state["phase"],"preview")
+            return state
+
+        state = preview()
+        candidates = {r["id"]: r for r in state["result"]["candidates"]}
+        self.assertEqual(set(candidates), {empty["id"],archived["id"]})
+        self.assertFalse(candidates[empty["id"]]["has_data"])
+        self.assertTrue(candidates[archived["id"]]["has_data"])
+
+        result = self.post("crm/sync/apply",token=state["token"],cleanup=True)
+        self.assertEqual(result["result"]["cleanup"]["removed"],1)
+        self.assertFalse(path(empty).exists())
+        self.assertTrue(old_path.is_file())
+        self.assertTrue(path(manual).is_dir())
+        self.assertTrue(path(mine).is_dir())
+
+        state=preview()
+        result=self.post("crm/sync/apply",token=state["token"],cleanup=True,with_data=True)["result"]["cleanup"]
+        self.assertEqual(result["removed"],1)
+        backup=Path(result["backup"])
+        self.assertTrue((backup/"恢复清单.json").is_file())
+        self.assertFalse(old_path.exists())
+        self.assertEqual((backup/"项目目录"/old_path.relative_to(config.root())).read_bytes(),b"unique-crm-cleanup-test")
+        self.assertNotIn(archived["id"],{p["id"] for p in self.api("projects")})
+        self.assertFalse(self.api("search",params={"q":"PRJ-CRM-997"}))
+        self.assertIsNone(m.db.one("SELECT id FROM jobs WHERE id=?",(row["id"],)))
+        with sqlite3.connect(backup/"清理前数据库.db") as db:
+            self.assertEqual(db.execute("SELECT id FROM projects WHERE id=?",(archived["id"],)).fetchone()[0],archived["id"])
+        self.assertEqual(preview()["result"]["candidates"],[])
+
+    def test_scheduler_only_mine(self):
+        from unittest.mock import Mock, patch
+        previous = {key:config.get(key) for key in ("crm_auto","crm_scope","crm_last_sync")}
+        try:
+            config.update({"crm_auto":True,"crm_scope":"all","crm_last_sync":time.time()-m.crm.DAILY-1})
+            sync=m.crm.Sync(m.db)
+            sync.stop_event=Mock()
+            sync.stop_event.wait.side_effect=[False,True]
+            with patch.object(sync,"launch",return_value=True) as launch:
+                sync._schedule()
+                launch.assert_called_once_with(False,"mine")
+        finally:
+            config.update(previous)
+
+    def test_cleanup_rollback(self):
+        from unittest.mock import patch
+        p = self.project("PRJ-CRM-999")
+        folder=config.root()/p["customer_dir"]/p["dir_name"]
+        content=folder/"未经登记.txt"
+        content.write_bytes(b"keep-me")
+        candidates=m.crm.crm_cleanup.plan(m.db, [], [p["project_no"]])
+        with patch.object(m.crm.crm_cleanup,"_delete_records",side_effect=ValueError("模拟失败")):
+            with self.assertRaises(ValueError):
+                m.crm.crm_cleanup.remove(m.db,candidates,[],[p["project_no"]],with_data=True)
+        self.assertEqual(content.read_bytes(),b"keep-me")
+        self.assertIsNotNone(m.db.one("SELECT id FROM projects WHERE id=?",(p["id"],)))
+        with self.assertRaises(ValueError):
+            m.crm.crm_cleanup.plan(m.db,[{"project_code":"MISSING"}], [p["project_no"]])
+
 
 
 class Benchmark(Base):

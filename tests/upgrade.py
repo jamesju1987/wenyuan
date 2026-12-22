@@ -1,4 +1,4 @@
-"""用已知的 1.6.4、1.8.0 或 1.9.0 原包和本地构建的新版包，在一次性目录验证升级。"""
+"""用已知的 1.6.4、1.8.0、1.9.0 或 1.10.0 原包和本地构建的新版包，在一次性目录验证升级。"""
 import hashlib
 import os
 import subprocess
@@ -19,6 +19,8 @@ client = TestClient(m.app, headers={"X-Guidang":"1"})
 SEED = COMMON + '''
 assert m.__version__ == "OLD_VERSION"
 m.config.update(dict(archive_root=str(home/"样例库"), watch_enabled=False, ocr_enabled=False))
+if m.__version__ == "1.10.0":
+    m.config.update({"crm_scope":"all"})
 with client:
     r=client.post("/api/projects",json=dict(project_no="PRJ-2026-981", name="示例",customer_short="银杉"))
     assert r.status_code == 200,r.text
@@ -30,14 +32,15 @@ with client:
     assert m.db.one("SELECT count(*) n FROM files WHERE state='superseded'")["n"]==1
 '''
 VERIFY = COMMON + '''
-assert m.__version__ == "1.10.0"
+assert m.__version__ == "1.10.1"
 with client:
     state=client.get("/api/state").json()
     assert Path(state["root"])==home/"样例库"
     assert Path(state["previous_data"])==home/"旧版"/"文渊"/"data"
-    assert state["version"]=="1.10.0" and not state["ai"]["gemini_selected"]
+    assert state["version"]=="1.10.1" and not state["ai"]["gemini_selected"]
     assert "Gemini Decision 2" in client.get("/static/app.js").text
     assert not client.get("/api/crm/sync").json()["auto"]
+    assert client.get("/api/crm/sync").json()["scope"] == "mine"
     assert client.get("/").status_code == 200
     assert client.get("/api/projects").json()[0]["local_only"]==0
     jobs=client.get("/api/jobs").json()
@@ -56,18 +59,19 @@ with client:
     assert Path(m.db.one("SELECT archive_path FROM files WHERE state='archived'")["archive_path"]).read_text().endswith("第一稿")
     assert Path(m.db.one("SELECT staged_path FROM jobs WHERE id=?",(jobs[1]["id"],))["staged_path"]).read_text().endswith("最终稿")
     assert m.db.one("PRAGMA integrity_check")=={"integrity_check":"ok"}
-    print("OLD_VERSION → 1.10.0 旧项目、待复核、全文索引、历史版本、撤销和数据库完整性通过")
+    print("OLD_VERSION → 1.10.1 旧项目、待复核、全文索引、历史版本、撤销和数据库完整性通过")
 '''
 
 
 def run(old, new):
     version = {
         "bbd3a7bf0f319e615ad22896a048f7cec9f7639c42f78017ca3cf464378ba407": "1.6.4",
+        "c164b8291b209caf9c7fcb555c19537eba1c26404952d1df9e6e653078bdce6f": "1.10.0",
         "5b7596d6852ea4b903cfd37b1f2ce9796b77f330e8fd0aed1f792272cdadc1de": "1.9.0",
         "d30df7c882fd922acf5a66024ecc603471fbff6b3674a93b5f6b0f670e7740af": "1.8.0",
     }.get(hashlib.sha256(old.read_bytes()).hexdigest())
     if not version:
-        raise ValueError("请提供已验证的 1.6.4、1.8.0 或 1.9.0 发行包")
+        raise ValueError("请提供已验证的 1.6.4、1.8.0、1.9.0 或 1.10.0 发行包")
     with tempfile.TemporaryDirectory(prefix="wenyuan-upgrade-") as tmp:
         root = Path(tmp).resolve()
         env = dict(os.environ, HOME=str(root), USERPROFILE=str(root), PYTHONPATH="",

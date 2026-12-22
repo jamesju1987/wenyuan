@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import config, projects
+from . import config, crm_cleanup, projects
 
 ORIGIN = "https://s.moule.cn"
 MAX_ROWS = 20000
@@ -19,6 +19,7 @@ READ = """async scope => {
     const token = localStorage.getItem("smartwork_token");
     if (!token || !localStorage.getItem("smartwork_user")) return {code: 401};
     const user = JSON.parse(localStorage.getItem("smartwork_user"));
+    if (!user || (user.id == null && !user.name)) return {code: 401};
     const paths = ["/api/crm/merged-projects", ...(scope === "all" ? ["/api/crm/projects"] : [])];
     for (const path of paths) {
         const response = await fetch(path, {headers: {Authorization: "Bearer " + token},
@@ -29,25 +30,26 @@ READ = """async scope => {
         if (body.code === 403 && path === paths[0]) continue;
         if (body.code !== 200) return {code: body.code};
         if (!Array.isArray(body.data?.items) || body.data.items.length > 20000) return {code: 422};
-        const names = value => (typeof value === "string" ? value.split(/[,，]/).map(s => s.trim()) : []);
+        const names = value => (typeof value === "string" ? value.split(/[,，、;；]/).map(s => s.trim()) : []);
         const deliveryNames = [...(body.data.userDelivererShortNames || []), ...(body.data.userTeacherNames || [])];
         const roles = user?.roles || [];
         const mine = row => {
-            if (scope === "all" || roles.includes("DELIVERY_MANAGER")) return true;
-            const display = user?.name;
-            return row.participants?.some(p => (user.id != null && p.user_id === user.id) ||
+            if (scope === "all") return true;
+            const display = typeof user?.name === "string" ? user.name.trim() : "";
+            return row.participants?.some(p => (user.id != null && String(p.user_id) === String(user.id)) ||
                       (display && p.user_name === display)) ||
                 (display && [row.owner_name, row.manager_name, row.association?.presales_user,
-                             row.association?.pm_user].some(value => names(value).includes(display))) ||
-                (roles.includes("DELIVERY_STAFF") &&
+                             row.association?.pm_user, row.association?.delivery_user].some(value => names(value).includes(display))) ||
+                (roles.includes("DELIVERY_STAFF") && !roles.includes("DELIVERY_MANAGER") &&
                     names(row.association?.delivery_user).some(value => deliveryNames.includes(value)));
         };
-        const items = body.data.items
-            .filter(row => row && (path === paths[1] || row.type === "PROJECT") && mine(row))
+        const contracts = body.data.items.filter(row => row && (path === paths[1] || row.type === "PROJECT"));
+        const items = contracts.filter(mine)
             .map(row => ({project_code: row.project_code, name: row.name,
                 customer: row.customer_name || row.customer?.name, category: row.category_name,
                 stage: row.stage}));
-        return {code: 200, items, count: body.data.items.length, total: body.data.total};
+        return {code: 200, items, all_codes: contracts.map(row => row.project_code),
+            account: user.name || "", count: body.data.items.length, total: body.data.total};
     }
     return {code: 403};
 }"""
@@ -110,7 +112,7 @@ def fetch_projects(profile, interactive, progress, scope="mine"):
                     if result["code"] == 200:
                         if result.get("total") is not None and int(result["total"]) > result["count"]:
                             raise ValueError("CRM 只返回了部分项目，本次未写入。请联系 CRM 管理员确认列表接口")
-                        return result["items"]
+                        return result
                     if result["code"] == 403:
                         raise ValueError("当前钉钉账号没有 CRM 项目列表权限")
                     if result["code"] != 401:
@@ -203,13 +205,22 @@ class Sync:
 
     def _run(self, interactive, scope):
         try:
-            items = fetch_projects(self.profile, interactive, self._progress, scope)
+            snapshot = fetch_projects(self.profile, interactive, self._progress, scope)
+            items = snapshot["items"]
             self._progress("reading", "正在按项目编号检查项目")
             if interactive:
                 result = import_missing(self.db, items, preview=True)
+                candidates = []
+                if scope == "mine":
+                    try:
+                        candidates = crm_cleanup.plan(self.db, items, snapshot["all_codes"])
+                    except ValueError as error:
+                        result["cleanup_error"] = str(error)
+                result["candidates"] = candidates
+                result["account"] = snapshot.get("account", "")
                 token = secrets.token_urlsafe(18)
                 with self.lock:
-                    self.pending = (token, time.monotonic(), scope, items)
+                    self.pending = (token, time.monotonic(), scope, snapshot, candidates)
                     self.state.update(phase="preview", message="", result=result, token=token,
                                       preview_scope=scope)
             else:
@@ -224,16 +235,21 @@ class Sync:
             with self.lock:
                 self.busy = False
 
-    def apply(self, token):
+    def apply(self, token, cleanup=False, with_data=False):
         with self.lock:
             if self.busy or not self.pending or token != self.pending[0] or time.monotonic() - self.pending[1] > 600:
                 raise ValueError("同步预览已变化或过期，请重新读取")
-            _, _, scope, items = self.pending
+            _, _, scope, snapshot, candidates = self.pending
+            if cleanup and scope != "mine":
+                raise ValueError("请先读取我的项目再清理")
             self.pending = None
             self.busy = True
             self.state = {"phase": "writing", "message": "正在新增项目", "result": None}
         try:
-            self._apply(items, scope)
+            self._apply(snapshot["items"], scope, snapshot if cleanup else None, candidates, with_data)
+        except ValueError as error:
+            self._progress("error", str(error))
+            raise
         except Exception:
             self._progress("error", "同步未全部完成。已写入的项目会在重试时跳过")
             raise ValueError("同步未全部完成，请重新读取项目") from None
@@ -241,9 +257,12 @@ class Sync:
             with self.lock:
                 self.busy = False
 
-    def _apply(self, items, scope):
+    def _apply(self, items, scope, cleanup_snapshot=None, candidates=(), with_data=False):
         result = import_missing(self.db, items)
-        config.update({"crm_last_sync": time.time(), "crm_scope": scope})
+        if cleanup_snapshot:
+            result["cleanup"] = crm_cleanup.remove(
+                self.db, candidates, items, cleanup_snapshot["all_codes"], with_data)
+        config.update({"crm_last_sync": time.time(), "crm_scope": "mine"})
         with self.lock:
             self.state.update(phase="done", message="", result=result)
 
@@ -257,5 +276,5 @@ class Sync:
         while not self.stop_event.wait(45):
             last = config.get("crm_last_sync") or 0
             if config.get("crm_auto") and last and time.time() - max(last, last_attempt) >= DAILY:
-                if self.launch(False, config.get("crm_scope")):
+                if self.launch(False, "mine"):
                     last_attempt = time.time()

@@ -488,6 +488,8 @@ class CrmScope(BaseModel):
 
 class CrmApply(BaseModel):
     token: str
+    cleanup: bool = False
+    with_data: bool = False
 
 
 @app.get("/api/crm/sync")
@@ -503,7 +505,13 @@ def sync_crm(body: CrmScope):
 
 @app.post("/api/crm/sync/apply")
 def crm_apply(body: CrmApply):
-    crm_sync.apply(body.token)
+    if body.cleanup:
+        with db.writes, pipeline.lock:
+            if pipeline.inflight or pipeline.queue_size():
+                raise ValueError("请等待文件归档队列处理完毕，再确认清理")
+            crm_sync.apply(body.token, cleanup=True, with_data=body.with_data)
+    else:
+        crm_sync.apply(body.token)
     return crm_sync.info()
 
 

@@ -163,6 +163,7 @@ def load() -> Dict[str, Any]:
             except Exception:
                 pass
         data.pop("gemini_api_key", None)
+        data["crm_scope"] = "mine"
         _settings = data
         return dict(_settings)
 

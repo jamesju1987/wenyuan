@@ -1197,18 +1197,28 @@ async function crmSheet() {
   let state = await api("/api/crm/sync");
   let watch = false;
   const root = sheet(`<h2>同步项目</h2>
-    <p class="intro">从公司 SmartWork 读取可见项目。已存在的项目编号会跳过。</p>
+    <p class="intro">默认读取我的项目，按编号补建新项目，也可清理误同步的其他 CRM 项目。</p>
     <div class="body">
       <div class="row" style="padding:0"><label for="crm-scope">同步范围</label>
         <select id="crm-scope" class="field"><option value="mine">我的项目</option><option value="all">全部可见项目</option></select>
       </div>
-      <label class="check-line"><input type="checkbox" id="crm-auto" ${state.auto ? "checked" : ""}>文渊运行时，每天自动同步一次</label>
+      <label class="check-line"><input type="checkbox" id="crm-auto" ${state.auto ? "checked" : ""}>文渊运行时，每天同步我的项目</label>
       <p class="note" id="crm-status" role="status"></p>
       <div id="crm-errors"></div>
+      <div id="crm-cleanup" hidden>
+        <label class="check-line"><input type="checkbox" id="crm-remove" checked>移出不属于我的空项目</label>
+        <label class="check-line"><input type="checkbox" id="crm-with-data">同时移出含文件或历史记录的项目（保留完整备份）</label>
+        <details><summary id="crm-cleanup-count"></summary><div id="crm-cleanup-list" style="max-height:220px;overflow:auto"></div></details>
+        <p class="note">已移出的目录和清理前数据库保存在归档库下的 .crm-cleanup 文件夹。CRM 中的项目不受影响。</p>
+      </div>
     </div>`, async () => {
       const scope = $("#crm-scope",root).value;
       if (state.phase === "preview" && state.preview_scope === scope) {
-        state = await api("/api/crm/sync/apply", {json:{token:state.token}});
+        const cleanup = scope === "mine" && !$("#crm-cleanup",root).hidden && $("#crm-remove",root).checked;
+        const withData = cleanup && $("#crm-with-data",root).checked;
+        const count = (state.result?.candidates || []).filter(p => !p.blocked && (withData || !p.has_data)).length;
+        if (cleanup && count && !window.confirm(`确认从本地移出 ${count} 个不属于我的项目？目录和清理前数据库将保留备份。`)) return false;
+        state = await api("/api/crm/sync/apply", {json:{token:state.token, cleanup, with_data:withData}});
         show();
         await refreshMeta();
         if (S.route === "projects") renderProjects();
@@ -1229,15 +1239,36 @@ async function crmSheet() {
     if (result) {
       const pending = state.phase === "preview";
       status = `读取 ${result.received} 个项目 · ${pending ? "可新增 " + result.new : "新增 " + result.created} · 跳过 ${result.skipped} · ${pending ? "待核对 " : "失败 "}${result.failed}`;
+      if (pending && result.account) status = result.account + " · " + status;
+      if (result.cleanup) status += ` · 已移出 ${result.cleanup.removed} · 保留 ${result.cleanup.kept}`;
       if (pending && $("#crm-scope",root).value !== state.preview_scope) {
         status = "同步范围已更改，请重新读取项目。";
       }
     }
     $("#crm-status",root).textContent = status;
-    $("#crm-errors",root).innerHTML = result?.errors.map(message => `<p class="note">${esc(message)}</p>`).join("") || "";
+    const errors = [...(result?.errors || [])];
+    if (result?.cleanup_error) errors.push(result.cleanup_error);
+    $("#crm-errors",root).innerHTML = errors.map(message => `<p class="note">${esc(message)}</p>`).join("");
+    if (result?.cleanup?.backup) {
+      const link = document.createElement("button");
+      link.className = "btn";
+      link.textContent = "打开清理备份";
+      link.onclick = () => openPath(result.cleanup.backup);
+      $("#crm-errors",root).appendChild(link);
+    }
     const select = $("#crm-scope",root);
     select.disabled = state.busy;
     const ready = state.phase === "preview" && select.value === state.preview_scope;
+    const candidates = ready && select.value === "mine" ? result?.candidates || [] : [];
+    $("#crm-cleanup",root).hidden = !candidates.length;
+    if (candidates.length) {
+      const empty = candidates.filter(p => !p.has_data && !p.blocked).length;
+      const data = candidates.filter(p => p.has_data && !p.blocked).length;
+      $("#crm-cleanup-count",root).textContent = `可移出空项目 ${empty} 个 · 含资料 ${data} 个 · 暂不可移出 ${candidates.length-empty-data} 个`;
+      $("#crm-with-data",root).disabled = !data || !$("#crm-remove",root).checked;
+      $("#crm-cleanup-list",root).innerHTML = candidates.map(p =>
+        `<p class="note">${esc(p.project_no)} · ${esc(p.name)} · ${esc(p.blocked || (p.has_data ? "含资料" : "空项目"))}</p>`).join("");
+    }
     $("[data-ok]",root).textContent = state.busy ? "同步中…" : ready ? "确认同步" : "读取项目";
     const button = $("[data-ok]",root);
     button.toggleAttribute("aria-busy", state.busy);
@@ -1263,8 +1294,12 @@ async function crmSheet() {
     finally { watch = false; }
   }
 
-  $("#crm-scope",root).value = state.preview_scope || state.scope || "mine";
+  $("#crm-scope",root).value = state.preview_scope || "mine";
   $("#crm-scope",root).onchange = show;
+  $("#crm-remove",root).onchange = () => {
+    if (!$("#crm-remove",root).checked) $("#crm-with-data",root).checked = false;
+    show();
+  };
   $("#crm-auto",root).onchange = async event => {
     const checkbox = event.target;
     try {

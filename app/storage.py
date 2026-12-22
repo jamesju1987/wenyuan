@@ -44,6 +44,15 @@ def recover(db):
     if not db.one("SELECT token FROM completed_moves WHERE token=?", (token,)):
         for a, b, sha in reversed(plan["moves"]):
             src, dst = Path(a), Path(b)
+            if sha is None:
+                # 目录清理只在同一文件系统上原子改名，不能以复制替代。
+                if src.is_dir() and not src.is_symlink() and not dst.exists():
+                    continue
+                if src.exists() or src.is_symlink() or not dst.is_dir() or dst.is_symlink():
+                    raise ValueError(f"中断的项目移动需要人工核查：{log}")
+                src.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(dst, src)
+                continue
             if src.is_file() and not dst.exists():
                 continue
             if src.exists() or not dst.is_file() or dst.is_symlink() or digest(dst) != sha:
@@ -60,9 +69,17 @@ def file_changes(db):
         recover(db)
         plan = {"token": uuid.uuid4().hex, "moves": []}
 
-        def move(src, dst, expected=None):
+        def move(src, dst, expected=None, directory=False):
             if src.is_symlink() or dst.exists() or dst.is_symlink():
                 raise ValueError("文件位置已改变，请刷新后重试")
+            if directory:
+                if not src.is_dir():
+                    raise ValueError("项目目录位置已改变，请刷新后重试")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                plan["moves"].append([str(src), str(dst), None])
+                _persist(db, plan)
+                os.rename(src, dst)
+                return
             sha = expected or digest(src)
             dst.parent.mkdir(parents=True, exist_ok=True)
             plan["moves"].append([str(src), str(dst), sha])
